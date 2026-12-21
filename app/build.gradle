@@ -11,8 +11,8 @@ android {
         applicationId 'com.cmdport.android'
         minSdk 26
         targetSdk 34
-        versionCode 12
-        versionName '1.8.0-rust-display'
+        versionCode 14
+        versionName '1.9.1-rust-buildfix'
 
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a'

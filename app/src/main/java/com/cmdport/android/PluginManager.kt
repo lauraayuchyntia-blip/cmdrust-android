@@ -59,6 +59,46 @@ class PluginManager(context: Context) {
                     "IPCONFIG\n"
             )
         }
+        val desktopHelper = File(pluginsDir, "desktop_launcher.sh")
+        if (!desktopHelper.exists()) {
+            desktopHelper.writeText(
+                "#!/system/bin/sh\n" +
+                    "# @name: Linux Desktop Helper (XFCE/LXDE/Openbox)\n" +
+                    "# @version: 1.0\n" +
+                    "# @desc: Optimasi low-RAM untuk Termux-X11 / proot di Helio A25\n" +
+                    "DE=\"${1:-xfce}\"\n" +
+                    "export DISPLAY=:0\n" +
+                    "export LIBGL_ALWAYS_SOFTWARE=1\n" +
+                    "export GALLIUM_DRIVER=llvmpipe\n" +
+                    "echo \"Desktop preset: $DE | Resolusi disarankan: 1280x720 (compositor off)\"\n" +
+                    "case \"$DE\" in\n" +
+                    "  xfce)\n" +
+                    "    echo \"Jalankan di Termux/proot: xfconf-query -c xfwm4 -p /general/use_compositing -s false && startxfce4\"\n" +
+                    "    ;;\n" +
+                    "  lxde)\n" +
+                    "    echo \"Jalankan di Termux/proot: startlxde\"\n" +
+                    "    ;;\n" +
+                    "  openbox)\n" +
+                    "    echo \"Jalankan di Termux/proot: openbox-session\"\n" +
+                    "    ;;\n" +
+                    "  *)\n" +
+                    "    echo \"Pilihan: xfce | lxde | openbox\"\n" +
+                    "    ;;\n" +
+                    "esac\n"
+            )
+        }
+        val viewerPreset = File(pluginsDir, "viewer_hd_preset.bat")
+        if (!viewerPreset.exists()) {
+            viewerPreset.writeText(
+                "@echo off\n" +
+                    "REM @name: CMD Viewer HD Preset\n" +
+                    "REM @version: 1.0\n" +
+                    "REM @desc: Set 1280x720 RGB_565 hemat RAM + frame demo\n" +
+                    "DISPLAY SEND MODE RGB565\n" +
+                    "DISPLAY SEND SIZE 1280 720\n" +
+                    "DISPLAY TEST\n"
+            )
+        }
     }
 
     fun templates(): List<PluginTemplate> = listOf(

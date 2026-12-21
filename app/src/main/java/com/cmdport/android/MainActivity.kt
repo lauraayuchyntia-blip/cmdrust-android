@@ -626,13 +626,13 @@ class MainActivity : AppCompatActivity() {
         if (ext == "sh" || ext == "py") {
             paint(Regex("#.*$", RegexOption.MULTILINE), "#6A9955")
             paint(Regex("\"[^\"]*\"|'[^']*'"), "#CE9178")
-            paint(Regex("\b(if|then|else|elif|fi|for|while|do|done|case|esac|echo|export|def|return|import|from)\b"), "#569CD6")
-            paint(Regex("\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}"), "#9CDCFE")
+            paint(Regex("\\b(if|then|else|elif|fi|for|while|do|done|case|esac|echo|export|def|return|import|from)\\b"), "#569CD6")
+            paint(Regex("\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}"), "#9CDCFE")
         } else {
-            paint(Regex("(?i)^\s*(REM\b|::).*$", RegexOption.MULTILINE), "#6A9955")
-            paint(Regex("(?m)^\s*:[A-Za-z0-9_]+"), "#DCDCAA")
+            paint(Regex("(?i)^\\s*(REM\\b|::).*$", RegexOption.MULTILINE), "#6A9955")
+            paint(Regex("(?m)^\\s*:[A-Za-z0-9_]+"), "#DCDCAA")
             paint(Regex("\"[^\"]*\""), "#CE9178")
-            paint(Regex("(?i)\b(ECHO|SET|SETLOCAL|ENDLOCAL|IF|ELSE|EXIST|DEFINED|EQU|NEQ|LSS|LEQ|GTR|GEQ|FOR|IN|DO|GOTO|CALL|EXIT|SHIFT|PAUSE|DIR|COPY|XCOPY|MOVE|DEL|MKDIR|RMDIR|CD|PUSHD|POPD|START|CURL|WGET|PING|CHOICE)\b"), "#569CD6")
+            paint(Regex("(?i)\\b(ECHO|SET|SETLOCAL|ENDLOCAL|IF|ELSE|EXIST|DEFINED|EQU|NEQ|LSS|LEQ|GTR|GEQ|FOR|IN|DO|GOTO|CALL|EXIT|SHIFT|PAUSE|DIR|COPY|XCOPY|MOVE|DEL|MKDIR|RMDIR|CD|PUSHD|POPD|START|CURL|WGET|PING|CHOICE)\\b"), "#569CD6")
             paint(Regex("%[A-Za-z0-9_~:*=,]+%|![A-Za-z0-9_~:*=,]+!"), "#9CDCFE")
         }
     }
@@ -751,7 +751,7 @@ class MainActivity : AppCompatActivity() {
                     0 -> showManualPluginEditorDialog()
                     1 -> showInstallPluginUrlDialog()
                     2 -> {
-                        switchView("STORAGE")
+                        switchScreen(viewStorage)
                         Toast.makeText(
                             this,
                             "Tekan lama file .bat/.cmd/.sh lalu pilih 'Impor sebagai Plugin'",
@@ -1163,7 +1163,7 @@ class MainActivity : AppCompatActivity() {
                 } else if (!target.enabled) {
                     appendLine("Plugin '${target.file.name}' sedang nonaktif. Aktifkan di menu Plugins.")
                 } else {
-                    val cmd = if (target.ext == "sh") "SH "${target.file.absolutePath}"" else "CALL "${target.file.absolutePath}""
+                    val cmd = buildPluginRunCommand(target.file) ?: "ECHO Ekstensi .${target.ext} butuh runtime terpisah."
                     Thread {
                         val out = NativeCmd.exec(cmd).substringBefore('\u0001')
                         runOnUiThread {
