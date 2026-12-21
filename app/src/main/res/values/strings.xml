@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Command Prompt</string>
+    <string name="grant_storage">Izinkan Penyimpanan</string>
+    <string name="cmd_hint">Ketik perintah (misal: DIR, HELP)...</string>
+</resources>

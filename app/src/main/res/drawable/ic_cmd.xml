@@ -1,0 +1,30 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <!-- Outer frame (classic Windows CMD window) -->
+    <path
+        android:fillColor="#E5E5E5"
+        android:pathData="M4,8h40v32H4z" />
+    <!-- Title bar -->
+    <path
+        android:fillColor="#2D2D30"
+        android:pathData="M6,10h36v6H6z" />
+    <!-- Title bar window dots/square -->
+    <path
+        android:fillColor="#CCCCCC"
+        android:pathData="M36,12h4v2h-4z" />
+    <!-- Pure black console interior -->
+    <path
+        android:fillColor="#0C0C0C"
+        android:pathData="M6,16h36v22H6z" />
+    <!-- Prompt ">" -->
+    <path
+        android:fillColor="#F2F2F2"
+        android:pathData="M11,22l6,4 -6,4v-2.2l3.2,-1.8L11,24.2z" />
+    <!-- Underscore cursor "_" -->
+    <path
+        android:fillColor="#F2F2F2"
+        android:pathData="M19,29h8v2h-8z" />
+</vector>

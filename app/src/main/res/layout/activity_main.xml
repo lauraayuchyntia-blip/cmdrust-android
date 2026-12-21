@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/windowFrame"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0C0C0C"
+    android:orientation="vertical">
+
+    <!-- Authentic Windows Command Prompt Title Bar -->
+    <LinearLayout
+        android:id="@+id/titleBar"
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:background="#FFFFFF"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="6dp"
+            android:contentDescription="cmd"
+            android:src="@drawable/ic_cmd" />
+
+        <TextView
+            android:id="@+id/titleBarText"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:fontFamily="sans-serif"
+            android:singleLine="true"
+            android:text="C:\\Windows\\system32\\cmd.exe"
+            android:textColor="#000000"
+            android:textSize="12sp" />
+
+        <!-- Minimize -->
+        <TextView
+            android:id="@+id/btnWinMin"
+            android:layout_width="40dp"
+            android:layout_height="match_parent"
+            android:background="?android:attr/selectableItemBackground"
+            android:gravity="center"
+            android:text="&#x2015;"
+            android:textColor="#000000"
+            android:textSize="12sp" />
+
+        <!-- Toggle Font / Zoom -->
+        <TextView
+            android:id="@+id/btnWinMax"
+            android:layout_width="40dp"
+            android:layout_height="match_parent"
+            android:background="?android:attr/selectableItemBackground"
+            android:gravity="center"
+            android:text="&#x25A1;"
+            android:textColor="#000000"
+            android:textSize="13sp" />
+
+        <!-- Close -->
+        <TextView
+            android:id="@+id/btnWinClose"
+            android:layout_width="40dp"
+            android:layout_height="match_parent"
+            android:background="?android:attr/selectableItemBackground"
+            android:gravity="center"
+            android:text="&#x00D7;"
+            android:textColor="#000000"
+            android:textSize="16sp" />
+    </LinearLayout>
+
+    <!-- Thin Windows permission warning bar (only visible if storage denied) -->
+    <LinearLayout
+        android:id="@+id/permissionBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#1F1F1F"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="6dp"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:fontFamily="monospace"
+            android:text="Access denied: izinkan penyimpanan untuk C:\\"
+            android:textColor="#E5E5E5"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/btnGrantPermission"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="#333333"
+            android:fontFamily="monospace"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="4dp"
+            android:text="IZINKAN"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- Pure Windows Console Viewport -->
+    <ScrollView
+        android:id="@+id/consoleScroll"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="#0C0C0C"
+        android:fillViewport="true"
+        android:paddingHorizontal="8dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="6dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/consoleOutput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:includeFontPadding="false"
+                android:lineSpacingExtra="1dp"
+                android:textColor="#CCCCCC"
+                android:textIsSelectable="true"
+                android:textSize="12sp" />
+
+            <!-- Inline prompt directly inside the console flow -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="top"
+                android:orientation="horizontal"
+                android:paddingTop="1dp">
+
+                <TextView
+                    android:id="@+id/promptLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:text="C:\\&gt;"
+                    android:textColor="#CCCCCC"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/commandInput"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:background="@null"
+                    android:cursorVisible="true"
+                    android:fontFamily="monospace"
+                    android:imeOptions="actionSend|flagNoExtractUi"
+                    android:includeFontPadding="false"
+                    android:inputType="textNoSuggestions|textVisiblePassword"
+                    android:minHeight="24dp"
+                    android:paddingStart="0dp"
+                    android:paddingTop="0dp"
+                    android:paddingEnd="4dp"
+                    android:paddingBottom="4dp"
+                    android:singleLine="true"
+                    android:textColor="#CCCCCC"
+                    android:textCursorDrawable="@null"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- Thin classic monochrome terminal key row -->
+    <HorizontalScrollView
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:background="#181818"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="4dp">
+
+            <TextView android:id="@+id/qTab" android:layout_width="wrap_content" android:layout_height="26dp" android:layout_marginHorizontal="2dp" android:background="#262626" android:fontFamily="monospace" android:gravity="center" android:paddingHorizontal="10dp" android:text="TAB" android:textColor="#E5E5E5" android:textSize="11sp" />
+            <TextView android:id="@+id/qUp" android:layout_width="wrap_content" android:layout_height="26dp" android:layout_marginHorizontal="2dp" android:background="#262626" android:fontFamily="monospace" android:gravity="center" android:paddingHorizontal="12dp" android:text="&#x2191;" android:textColor="#E5E5E5" android:textSize="12sp" />
+            <TextView android:id="@+id/qDown" android:layout_width="wrap_content" android:layout_height="26dp" android:layout_marginHorizontal="2dp" android:background="#262626" android:fontFamily="monospace" android:gravity="center" android:paddingHorizontal="12dp" android:text="&#x2193;" android:textColor="#E5E5E5" android:textSize="12sp" />
+            <TextView android:id="@+id/qCtrlC" android:layout_width="wrap_content" android:layout_height="26dp" android:layout_marginHorizontal="2dp" android:background="#262626" android:fontFamily="monospace" android:gravity="center" android:paddingHorizontal="10dp" android:text="^C" android:textColor="#E5E5E5" android:textSize="11sp" />
+            <TextView android:id="@+id/qDir" android:layout_width="wrap_content" android:layout_height="26dp" android:layout_marginHorizontal="2dp" android:background="#262626" android:fontFamily="monospace" android:gravity="center" android:paddingHorizontal="10dp" android:text="DIR" android:textColor="#CCCCCC" android:textSize="11sp" />
+            <TextView android:id="@+id/qCdUp" android:layout_width="wrap_content" android:layout_height="26dp" android:layout_marginHorizontal="2dp" android:background="#262626" android:fontFamily="monospace" android:gravity="center" android:paddingHorizontal="10dp" android:text="CD.." android:textColor="#CCCCCC" android:textSize="11sp" />
+            <TextView android:id="@+id/qCls" android:layout_width="wrap_content" android:layout_height="26dp" android:layout_marginHorizontal="2dp" android:background="#262626" android:fontFamily="monospace" android:gravity="center" android:paddingHorizontal="10dp" android:text="CLS" android:textColor="#CCCCCC" android:textSize="11sp" />
+            <TextView android:id="@+id/qEnter" android:layout_width="wrap_content" android:layout_height="26dp" android:layout_marginHorizontal="2dp" android:background="#333333" android:fontFamily="monospace" android:gravity="center" android:paddingHorizontal="12dp" android:text="ENTER" android:textColor="#FFFFFF" android:textSize="11sp" />
+        </LinearLayout>
+    </HorizontalScrollView>
+</LinearLayout>
