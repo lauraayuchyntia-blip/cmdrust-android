@@ -1,55 +1,55 @@
 plugins {
-    id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
 }
 
 android {
-    namespace = "com.cmdport.android"
-    compileSdk = 34
+    namespace 'com.cmdport.android'
+    compileSdk 34
 
     defaultConfig {
-        applicationId = "com.cmdport.android"
-        minSdk = 26
-        targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0-rust"
+        applicationId 'com.cmdport.android'
+        minSdk 26
+        targetSdk 34
+        versionCode 2
+        versionName '1.1.0-rust'
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters 'arm64-v8a', 'armeabi-v7a'
         }
     }
 
     sourceSets {
-        getByName("main") {
-            jniLibs.srcDirs("src/main/jniLibs")
+        main {
+            jniLibs.srcDirs = ['src/main/jniLibs']
         }
     }
 
     signingConfigs {
-        getByName("debug") {
-            enableV1Signing = true
-            enableV2Signing = true
+        debug {
+            v1SigningEnabled true
+            v2SigningEnabled true
         }
     }
 
     buildTypes {
-        getByName("debug") {
-            signingConfig = signingConfigs.getByName("debug")
-            isMinifyEnabled = false
+        debug {
+            signingConfig signingConfigs.debug
+            minifyEnabled false
         }
-        getByName("release") {
-            signingConfig = signingConfigs.getByName("debug")
-            isMinifyEnabled = false
+        release {
+            signingConfig signingConfigs.debug
+            minifyEnabled false
         }
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 
     kotlinOptions {
-        jvmTarget = "17"
+        jvmTarget = '17'
     }
 
     packaging {
@@ -60,6 +60,6 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.12.0")
-    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.6.1'
 }
