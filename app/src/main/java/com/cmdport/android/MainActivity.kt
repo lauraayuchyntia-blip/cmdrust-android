@@ -1,6 +1,8 @@
 package com.cmdport.android
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -231,6 +233,10 @@ class MainActivity : AppCompatActivity() {
                     promptLabel.text = prompt
                     pendingInputCallback = { value -> NativeCmd.setVar(key, value) }
                 }
+            }
+            action.startsWith("CLIP:") -> {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("cmd", action.removePrefix("CLIP:")))
             }
             action.startsWith("START:") -> launchTarget(action.removePrefix("START:"))
         }

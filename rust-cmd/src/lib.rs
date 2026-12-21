@@ -3,7 +3,8 @@ use jni::sys::{jboolean, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,6 +29,9 @@ struct CmdEngine {
     local_stack: Vec<EnvSnapshot>,
     dir_stack: Vec<PathBuf>,
     history: Vec<String>,
+    subst_drives: BTreeMap<char, PathBuf>,
+    reg: BTreeMap<String, String>,
+    vol_label: String,
     current_dir: PathBuf,
     c_root: PathBuf,
     d_root: PathBuf,
@@ -103,6 +107,9 @@ impl CmdEngine {
             local_stack: Vec::new(),
             dir_stack: Vec::new(),
             history: Vec::new(),
+            subst_drives: BTreeMap::new(),
+            reg: BTreeMap::new(),
+            vol_label: "ANDROID_STORAGE".to_string(),
             current_dir: start_dir,
             c_root: c_path,
             d_root: d_path,
@@ -139,6 +146,28 @@ impl CmdEngine {
                     let v = line[eq + 1..].trim().to_string();
                     if !k.is_empty() && !v.is_empty() {
                         self.assoc.insert(k, v);
+                    }
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(self.d_root.join(".cmd_env.ini")) {
+            for line in text.lines() {
+                if let Some(eq) = line.find('=') {
+                    let k = line[..eq].trim().to_string();
+                    let v = line[eq + 1..].to_string();
+                    if !k.is_empty() {
+                        self.env.insert(k, v);
+                    }
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(self.d_root.join(".cmd_reg.ini")) {
+            for line in text.lines() {
+                if let Some(eq) = line.find('=') {
+                    let k = line[..eq].trim().to_string();
+                    let v = line[eq + 1..].to_string();
+                    if !k.is_empty() {
+                        self.reg.insert(k, v);
                     }
                 }
             }
@@ -255,7 +284,7 @@ impl CmdEngine {
             let base = match drive {
                 'C' => &self.c_root,
                 'D' => &self.d_root,
-                _ => &self.current_dir,
+                other => self.subst_drives.get(&other).unwrap_or(&self.current_dir),
             };
             return if trimmed.is_empty() {
                 base.clone()
@@ -718,6 +747,103 @@ impl CmdEngine {
             "IPCONFIG" => self.run_android_shell("ip addr show 2>/dev/null || ifconfig"),
             "TASKLIST" => self.run_android_shell("ps -A"),
             "SYSTEMINFO" => self.cmd_systeminfo(),
+            "WINVER" => {
+                self.error_level = 0;
+                format!("Microsoft Windows 10.0.28000.3614\nCMD Rust Native on Android {}", self.android_ver)
+            }
+            "NSLOOKUP" => self.cmd_nslookup(args_raw),
+            "CURL" | "WGET" => self.cmd_curl(args_raw),
+            "TRACERT" => {
+                let target = tokenize(args_raw).into_iter().find(|t| !t.starts_with('-')).unwrap_or_default();
+                if target.is_empty() {
+                    self.error_level = 1;
+                    "Usage: TRACERT <host>".to_string()
+                } else {
+                    self.run_android_shell(&format!("traceroute -m 15 {} 2>/dev/null || ping -c 4 {}", shell_escape(&target), shell_escape(&target)))
+                }
+            }
+            "PATHPING" => {
+                let target = tokenize(args_raw).into_iter().find(|t| !t.starts_with('-')).unwrap_or_default();
+                if target.is_empty() {
+                    self.error_level = 1;
+                    "Usage: PATHPING <host>".to_string()
+                } else {
+                    self.run_android_shell(&format!("ip route 2>/dev/null; echo ---; ping -c 4 {}", shell_escape(&target)))
+                }
+            }
+            "NETSTAT" => self.cmd_netstat(),
+            "ARP" => fs::read_to_string("/proc/net/arp").unwrap_or_else(|_| self.run_android_shell("ip neigh")),
+            "ROUTE" => self.run_android_shell("ip route 2>/dev/null || cat /proc/net/route"),
+            "GETMAC" => self.cmd_getmac(),
+            "TELNET" => self.cmd_telnet(args_raw),
+            "NETSH" => self.run_android_shell("ip addr show 2>/dev/null; echo ---; ip route 2>/dev/null"),
+            "TASKKILL" => {
+                let pid = tokenize(args_raw).into_iter().find(|t| t.chars().all(|c| c.is_ascii_digit())).unwrap_or_default();
+                if pid.is_empty() {
+                    self.error_level = 1;
+                    "Usage: TASKKILL /PID <pid>".to_string()
+                } else {
+                    self.run_android_shell(&format!("kill {}", pid))
+                }
+            }
+            "POWERCFG" => self.cmd_powercfg(),
+            "TZUTIL" => self.run_android_shell("getprop persist.sys.timezone"),
+            "XCOPY" | "ROBOCOPY" => self.cmd_xcopy(args_raw),
+            "SUBST" => self.cmd_subst(args_raw),
+            "LABEL" => {
+                let lbl = args_raw.trim();
+                if lbl.is_empty() {
+                    format!("Volume in drive C is {}", self.vol_label)
+                } else {
+                    self.vol_label = lbl.to_string();
+                    self.error_level = 0;
+                    String::new()
+                }
+            }
+            "FSUTIL" => self.cmd_fsutil(args_raw),
+            "CHKDSK" | "DISKPART" => self.run_android_shell("df -h"),
+            "ICACLS" | "CACLS" => self.cmd_icacls(args_raw),
+            "REPLACE" => self.cmd_copy(args_raw),
+            "TAR" | "EXPAND" => self.run_android_shell(&format!("tar {}", args_raw)),
+            "CLIP" => {
+                let text = stdin.unwrap_or(args_raw);
+                self.actions.push(format!("CLIP:{}", text.replace('\u{0002}', " ")));
+                self.error_level = 0;
+                String::new()
+            }
+            "SETX" => self.cmd_setx(args_raw),
+            "CHOICE" => {
+                let msg = if args_raw.is_empty() { "[Y,N]? " } else { args_raw };
+                self.actions.push(format!("INPUT:ERRORLEVEL_CHOICE:{}", msg));
+                self.error_level = 0;
+                String::new()
+            }
+            "DOSKEY" => {
+                if args_raw.to_uppercase().contains("/HISTORY") {
+                    self.error_level = 0;
+                    self.history.join("\n")
+                } else {
+                    self.error_level = 0;
+                    "DOSKEY active. Use DOSKEY /HISTORY to view command history.".to_string()
+                }
+            }
+            "MODE" => {
+                self.error_level = 0;
+                "Status for device CON:\n  Lines: auto\n  Columns: auto\n  Code page: 65001".to_string()
+            }
+            "REG" => self.cmd_reg(args_raw),
+            "FORMAT" => {
+                self.error_level = 1;
+                "FORMAT is disabled for safety on Android storage.".to_string()
+            }
+            "SHUTDOWN" => {
+                self.error_level = 1;
+                "SHUTDOWN requires Android system/root privileges.".to_string()
+            }
+            "COMPACT" | "CIPHER" | "TAKEOWN" | "SC" | "SCHTASKS" => {
+                self.error_level = 0;
+                format!("{}: running in Android user sandbox (POSIX permissions apply).", upper)
+            }
             // Direct Linux shell gateway
             "SH" | "BASH" => {
                 if args_raw.is_empty() {
@@ -932,8 +1058,9 @@ impl CmdEngine {
             .map(|c| c.to_ascii_uppercase())
             .unwrap_or('C');
         format!(
-            " Volume in drive {} is ANDROID_STORAGE\n Volume Serial Number is 1000-2800",
-            drive
+            " Volume in drive {} is {}\n Volume Serial Number is 1000-2800",
+            drive,
+            self.vol_label
         )
     }
 
@@ -2003,27 +2130,321 @@ impl CmdEngine {
 
     fn cmd_help(&mut self) -> String {
         self.error_level = 0;
-        "CMD Rust Native Engine (cmd.exe 10.0.28000.3614):\n\
-Built-ins: ASSOC, BREAK, CALL, CD/CHDIR, CLS, COLOR, COPY (*, +), DATE,\n\
-DEL/ERASE (*, /S), DIR (/B,/W,/S,/AD,/A-D,/O:N|S|D), DPATH, ECHO, ENDLOCAL,\n\
-EXIT, FOR (list,/L,/D,/R,/F), FTYPE, GOTO, IF (/I,NOT,EXIST,==,EQU,NEQ,LSS,\n\
-LEQ,GTR,GEQ), KEYS, MD/MKDIR, MKLINK, MOVE, PATH, PAUSE, POPD, PROMPT,\n\
-PUSHD, RD/RMDIR, REM, REN/RENAME, SET (/A,/P), SETLOCAL, SHIFT, START, TIME,\n\
-TITLE, TYPE, VER, VERIFY, VOL\n\n\
-Pipeline & Windows Utils: FIND, FINDSTR, SORT, MORE, CHCP, WHOAMI, HOSTNAME,\n\
-TREE, WHERE, ATTRIB, FC, COMP, PING, IPCONFIG, TASKLIST, SYSTEMINFO, TIMEOUT\n\n\
+        "CMD Rust Native Engine (cmd.exe 10.0.28000.3614):
+\
+Core (45): ASSOC, BREAK, CALL, CD/CHDIR, CLS, COLOR, COPY, DATE, DEL/ERASE,
+\
+DIR, DPATH, ECHO, ENDLOCAL, EXIT, FOR (/L,/D,/R,/F), FTYPE, GOTO, IF, KEYS,
+\
+MD/MKDIR, MKLINK, MOVE, PATH, PAUSE, POPD, PROMPT, PUSHD, RD/RMDIR, REM,
+\
+REN/RENAME, SET (/A,/P), SETLOCAL, SHIFT, START, TIME, TITLE, TYPE, VER,
+\
+VERIFY, VOL
+
+\
+Network: PING, CURL, WGET, NSLOOKUP, TRACERT, PATHPING, IPCONFIG, NETSTAT,
+\
+ARP, ROUTE, GETMAC, TELNET, NETSH
+
+\
+System/File/Text: SYSTEMINFO, WINVER, TASKLIST, TASKKILL, POWERCFG, TZUTIL,
+\
+WHOAMI, HOSTNAME, XCOPY, ROBOCOPY, SUBST, LABEL, FSUTIL, CHKDSK, DISKPART,
+\
+TREE, WHERE, ATTRIB, ICACLS, FC, COMP, REPLACE, TAR, FIND, FINDSTR, SORT,
+\
+MORE, CLIP, SETX, CHOICE, DOSKEY, MODE, REG, CHCP, TIMEOUT, ANDROID, HELP
+
+\
 Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
             .to_string()
+    }
+
+    fn cmd_nslookup(&mut self, args: &str) -> String {
+        let Some(host) = tokenize(args).into_iter().next() else {
+            self.error_level = 1;
+            return "Usage: NSLOOKUP <domain>".to_string();
+        };
+        let query = format!("{}:80", host);
+        match query.to_socket_addrs() {
+            Ok(addrs) => {
+                let ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
+                if ips.is_empty() {
+                    self.error_level = 1;
+                    format!("*** Can't find {}", host)
+                } else {
+                    self.error_level = 0;
+                    format!("Name:    {}\nAddresses: {}", host, ips.join(", "))
+                }
+            }
+            Err(e) => {
+                self.error_level = 1;
+                format!("DNS lookup failed for {}: {}", host, e)
+            }
+        }
+    }
+
+    fn cmd_curl(&mut self, args: &str) -> String {
+        if is_android_bin_exists("curl") {
+            return self.run_android_shell(&format!("curl -sL {}", args));
+        }
+        let Some(url) = tokenize(args).into_iter().find(|t| t.starts_with("http://")) else {
+            self.error_level = 1;
+            return "Android curl binary not found. Built-in fallback supports http:// URLs (HTTPS requires /system/bin/curl or START <url>).".to_string();
+        };
+        let stripped = url.trim_start_matches("http://");
+        let (host_port, path) = match stripped.find('/') {
+            Some(i) => (&stripped[..i], &stripped[i..]),
+            None => (stripped, "/"),
+        };
+        let addr = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{}:80", host_port)
+        };
+        let host_hdr = host_port.split(':').next().unwrap_or(host_port);
+        match TcpStream::connect(&addr) {
+            Ok(mut stream) => {
+                let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n", path, host_hdr);
+                let _ = stream.write_all(req.as_bytes());
+                let mut buf = Vec::new();
+                let _ = stream.read_to_end(&mut buf);
+                self.error_level = 0;
+                let s = String::from_utf8_lossy(&buf);
+                s.split("\r\n\r\n").nth(1).unwrap_or(&s).chars().take(16384).collect()
+            }
+            Err(e) => {
+                self.error_level = 1;
+                format!("CURL error: {}", e)
+            }
+        }
+    }
+
+    fn cmd_telnet(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.len() < 2 {
+            self.error_level = 1;
+            return "Usage: TELNET <host> <port>".to_string();
+        }
+        let addr = format!("{}:{}", toks[0], toks[1]);
+        match addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+            Some(sock) => match TcpStream::connect_timeout(&sock, Duration::from_secs(5)) {
+                Ok(_) => {
+                    self.error_level = 0;
+                    format!("Connected to {} (TCP open).", addr)
+                }
+                Err(e) => {
+                    self.error_level = 1;
+                    format!("Could not open connection to {}: {}", addr, e)
+                }
+            },
+            None => {
+                self.error_level = 1;
+                format!("Cannot resolve host: {}", toks[0])
+            }
+        }
+    }
+
+    fn cmd_netstat(&mut self) -> String {
+        let sh = self.run_android_shell("netstat -tuln 2>/dev/null || ss -tuln 2>/dev/null");
+        if !sh.trim().is_empty() && !sh.contains("not found") {
+            return sh;
+        }
+        self.error_level = 0;
+        fs::read_to_string("/proc/net/tcp")
+            .unwrap_or_else(|_| "Network table unavailable.".to_string())
+    }
+
+    fn cmd_getmac(&mut self) -> String {
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir("/sys/class/net") {
+            for e in rd.filter_map(|x| x.ok()) {
+                let name = e.file_name().to_string_lossy().to_string();
+                if let Ok(addr) = fs::read_to_string(e.path().join("address")) {
+                    out.push(format!("{:<12} {}", name, addr.trim()));
+                }
+            }
+        }
+        if out.is_empty() {
+            self.run_android_shell("ip link show")
+        } else {
+            self.error_level = 0;
+            out.join("\n")
+        }
+    }
+
+    fn cmd_powercfg(&mut self) -> String {
+        self.error_level = 0;
+        let cap = fs::read_to_string("/sys/class/power_supply/battery/capacity").unwrap_or_else(|_| "unknown".to_string());
+        let st = fs::read_to_string("/sys/class/power_supply/battery/status").unwrap_or_else(|_| "unknown".to_string());
+        format!("Battery Level: {}%\nStatus: {}", cap.trim(), st.trim())
+    }
+
+    fn cmd_xcopy(&mut self, args: &str) -> String {
+        let toks: Vec<String> = tokenize(args).into_iter().filter(|t| !t.starts_with('/')).collect();
+        if toks.len() < 2 {
+            self.error_level = 1;
+            return "Invalid number of parameters".to_string();
+        }
+        let src = self.resolve_path(&toks[0]);
+        let dst = self.resolve_path(&toks[1]);
+        if !src.exists() {
+            self.error_level = 1;
+            return "File not found".to_string();
+        }
+        let count = xcopy_rec(&src, &dst, 0);
+        self.error_level = 0;
+        format!("{} File(s) copied", count)
+    }
+
+    fn cmd_subst(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.is_empty() {
+            self.error_level = 0;
+            return self
+                .subst_drives
+                .iter()
+                .map(|(k, v)| format!("{}:\\ => {}", k, v.to_string_lossy()))
+                .collect::<Vec<String>>()
+                .join("\n");
+        }
+        let drive_ch = toks[0].chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or(' ');
+        if !drive_ch.is_ascii_alphabetic() || drive_ch == 'C' || drive_ch == 'D' {
+            self.error_level = 1;
+            return "Invalid parameter (use E: through Z:)".to_string();
+        }
+        if toks.len() >= 2 && toks[1].eq_ignore_ascii_case("/D") {
+            self.subst_drives.remove(&drive_ch);
+            self.error_level = 0;
+            return String::new();
+        }
+        if toks.len() >= 2 {
+            let p = self.resolve_path(&toks[1]);
+            if p.exists() && p.is_dir() {
+                self.subst_drives.insert(drive_ch, p);
+                self.error_level = 0;
+                return String::new();
+            }
+        }
+        self.error_level = 1;
+        "Path not found".to_string()
+    }
+
+    fn cmd_fsutil(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.len() >= 4 && toks[0].eq_ignore_ascii_case("file") && toks[1].eq_ignore_ascii_case("createnew") {
+            let p = self.resolve_path(&toks[2]);
+            let size = toks[3].parse::<u64>().unwrap_or(0).min(10 * 1024 * 1024);
+            match fs::File::create(&p).and_then(|f| f.set_len(size)) {
+                Ok(_) => {
+                    self.error_level = 0;
+                    return format!("File {} is created ({} bytes)", self.to_virtual_path(&p), size);
+                }
+                Err(e) => {
+                    self.error_level = 1;
+                    return format!("Error: {}", e);
+                }
+            }
+        }
+        self.run_android_shell("df -h")
+    }
+
+    fn cmd_icacls(&mut self, args: &str) -> String {
+        let Some(tok) = tokenize(args).into_iter().next() else {
+            self.error_level = 1;
+            return "Usage: ICACLS <path>".to_string();
+        };
+        let p = self.resolve_path(&tok);
+        match fs::metadata(&p) {
+            Ok(m) => {
+                self.error_level = 0;
+                format!("{} mode={:o}", self.to_virtual_path(&p), m.permissions().mode() & 0o777)
+            }
+            Err(_) => {
+                self.error_level = 1;
+                "File not found".to_string()
+            }
+        }
+    }
+
+    fn cmd_setx(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.len() < 2 {
+            self.error_level = 1;
+            return "ERROR: Invalid syntax. Usage: SETX <name> <value>".to_string();
+        }
+        self.set_env(&toks[0], &toks[1]);
+        let _ = fs::create_dir_all(&self.d_root);
+        let body = self
+            .env
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<String>>()
+            .join("\n");
+        let _ = fs::write(self.d_root.join(".cmd_env.ini"), body);
+        self.error_level = 0;
+        "SUCCESS: Specified value was saved.".to_string()
+    }
+
+    fn cmd_reg(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.is_empty() {
+            self.error_level = 1;
+            return "Usage: REG QUERY|ADD|DELETE <key> [value]".to_string();
+        }
+        let op = toks[0].to_uppercase();
+        match op.as_str() {
+            "QUERY" => {
+                self.error_level = 0;
+                if toks.len() == 1 {
+                    return self.reg.iter().map(|(k, v)| format!("{} = {}", k, v)).collect::<Vec<String>>().join("\n");
+                }
+                let pref = toks[1].to_lowercase();
+                let hits: Vec<String> = self.reg.iter().filter(|(k, _)| k.to_lowercase().starts_with(&pref)).map(|(k, v)| format!("{} = {}", k, v)).collect();
+                if hits.is_empty() { "ERROR: The system was unable to find the specified registry key.".to_string() } else { hits.join("\n") }
+            }
+            "ADD" => {
+                if toks.len() < 3 {
+                    self.error_level = 1;
+                    return "Usage: REG ADD <key> <value>".to_string();
+                }
+                self.reg.insert(toks[1].clone(), toks[2].clone());
+                let _ = fs::create_dir_all(&self.d_root);
+                let body = self.reg.iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<String>>().join("\n");
+                let _ = fs::write(self.d_root.join(".cmd_reg.ini"), body);
+                self.error_level = 0;
+                "The operation completed successfully.".to_string()
+            }
+            "DELETE" => {
+                if toks.len() < 2 {
+                    self.error_level = 1;
+                    return "Usage: REG DELETE <key>".to_string();
+                }
+                self.reg.remove(&toks[1]);
+                let body = self.reg.iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<String>>().join("\n");
+                let _ = fs::write(self.d_root.join(".cmd_reg.ini"), body);
+                self.error_level = 0;
+                "The operation completed successfully.".to_string()
+            }
+            _ => {
+                self.error_level = 1;
+                "Supported REG operations: QUERY, ADD, DELETE".to_string()
+            }
+        }
     }
 
     fn switch_drive(&mut self, letter: char) -> String {
         let target = match letter {
             'C' => self.c_root.clone(),
             'D' => self.d_root.clone(),
-            _ => {
-                self.error_level = 1;
-                return "The system cannot find the drive specified.".to_string();
-            }
+            other => match self.subst_drives.get(&other) {
+                Some(p) => p.clone(),
+                None => {
+                    self.error_level = 1;
+                    return "The system cannot find the drive specified.".to_string();
+                }
+            },
         };
         if target.exists() {
             self.current_dir = target;
@@ -2407,6 +2828,28 @@ fn is_android_bin_exists(cmd: &str) -> bool {
 
 fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn xcopy_rec(src: &Path, dst: &Path, depth: usize) -> usize {
+    if depth > 6 {
+        return 0;
+    }
+    if src.is_file() {
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        return if fs::copy(src, dst).is_ok() { 1 } else { 0 };
+    }
+    let _ = fs::create_dir_all(dst);
+    let mut total = 0usize;
+    if let Ok(rd) = fs::read_dir(src) {
+        for e in rd.filter_map(|x| x.ok()) {
+            let p = e.path();
+            let d = dst.join(e.file_name());
+            total += xcopy_rec(&p, &d, depth + 1);
+        }
+    }
+    total
 }
 
 fn win_color(c: char) -> Option<&'static str> {
