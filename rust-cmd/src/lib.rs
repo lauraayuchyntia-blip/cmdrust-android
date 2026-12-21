@@ -326,6 +326,64 @@ impl CmdEngine {
             .replace("$$", "$")
     }
 
+    fn resolve_var_expr(&mut self, expr: &str) -> Option<String> {
+        let (name_part, mod_part) = match expr.split_once(':') {
+            Some((n, m)) => (n, Some(m)),
+            None => (expr, None),
+        };
+        let upper = name_part.to_uppercase();
+        let base = match upper.as_str() {
+            "CD" => Some(self.to_virtual_path(&self.current_dir)),
+            "ERRORLEVEL" => Some(self.error_level.to_string()),
+            "RANDOM" => Some(self.next_rand().to_string()),
+            "DATE" => Some(Self::format_date()),
+            "TIME" => Some(Self::format_time()),
+            _ => self.get_env_ci(name_part),
+        }?;
+        let Some(m) = mod_part else {
+            return Some(base);
+        };
+        // Substring modifier: %VAR:~start,len%
+        if let Some(slice_spec) = m.strip_prefix('~') {
+            let cs: Vec<char> = base.chars().collect();
+            let total = cs.len() as isize;
+            let (s_str, l_str) = match slice_spec.split_once(',') {
+                Some((a, b)) => (a.trim(), Some(b.trim())),
+                None => (slice_spec.trim(), None),
+            };
+            let start_raw = s_str.parse::<isize>().unwrap_or(0);
+            let start = if start_raw < 0 { (total + start_raw).max(0) } else { start_raw.min(total) } as usize;
+            let end = if let Some(ls) = l_str {
+                let len_raw = ls.parse::<isize>().unwrap_or(0);
+                if len_raw < 0 {
+                    (total + len_raw).max(start as isize) as usize
+                } else {
+                    (start + len_raw as usize).min(cs.len())
+                }
+            } else {
+                cs.len()
+            };
+            return Some(cs[start..end].iter().collect());
+        }
+        // Replace modifier: %VAR:old=new%
+        if let Some((old, new_s)) = m.split_once('=') {
+            if !old.is_empty() {
+                let low_base = base.to_lowercase();
+                let low_old = old.to_lowercase();
+                let mut res = String::new();
+                let mut pos = 0;
+                while let Some(rel) = low_base[pos..].find(&low_old) {
+                    res.push_str(&base[pos..pos + rel]);
+                    res.push_str(new_s);
+                    pos += rel + old.len();
+                }
+                res.push_str(&base[pos..]);
+                return Some(res);
+            }
+        }
+        Some(base)
+    }
+
     fn expand_vars(&mut self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         let chars: Vec<char> = text.chars().collect();
@@ -334,17 +392,8 @@ impl CmdEngine {
             if chars[i] == '%' {
                 if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '%') {
                     if rel_end > 0 {
-                        let name: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                        let upper = name.to_uppercase();
-                        let val = match upper.as_str() {
-                            "CD" => Some(self.to_virtual_path(&self.current_dir)),
-                            "ERRORLEVEL" => Some(self.error_level.to_string()),
-                            "RANDOM" => Some(self.next_rand().to_string()),
-                            "DATE" => Some(Self::format_date()),
-                            "TIME" => Some(Self::format_time()),
-                            _ => self.get_env_ci(&name),
-                        };
-                        if let Some(v) = val {
+                        let expr: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                        if let Some(v) = self.resolve_var_expr(&expr) {
                             out.push_str(&v);
                             i += rel_end + 2;
                             continue;
@@ -355,9 +404,9 @@ impl CmdEngine {
             if self.delayed_expansion && chars[i] == '!' {
                 if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '!') {
                     if rel_end > 0 {
-                        let name: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                        let val = self.get_env_ci(&name).unwrap_or_default();
-                        out.push_str(&val);
+                        let expr: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                        let v = self.resolve_var_expr(&expr).unwrap_or_default();
+                        out.push_str(&v);
                         i += rel_end + 2;
                         continue;
                     }
@@ -690,17 +739,29 @@ impl CmdEngine {
             "START" => {
                 let target = args_raw.trim().trim_matches('"');
                 if target.is_empty() {
-                    "Usage: START <url or file path>".to_string()
-                } else {
-                    let resolved = if target.starts_with("http://") || target.starts_with("https://")
-                    {
-                        target.to_string()
-                    } else {
-                        self.resolve_path(target).to_string_lossy().to_string()
-                    };
-                    self.actions.push(format!("START:{}", resolved));
+                    "Usage: START <url or existing file path>".to_string()
+                } else if target.starts_with("http://") || target.starts_with("https://") {
+                    self.actions.push(format!("START:{}", target));
                     self.error_level = 0;
                     String::new()
+                } else if target.starts_with("www.") {
+                    self.actions.push(format!("START:https://{}", target));
+                    self.error_level = 0;
+                    String::new()
+                } else {
+                    let p = self.resolve_path(target);
+                    if !p.exists() {
+                        self.error_level = 1;
+                        format!(
+                            "The system cannot find the file specified: {}\nTip: untuk download URL pakai CURL -O https://contoh.com/file",
+                            target
+                        )
+                    } else {
+                        self.actions
+                            .push(format!("START:{}", p.to_string_lossy()));
+                        self.error_level = 0;
+                        String::new()
+                    }
                 }
             }
             "MKLINK" => self.cmd_mklink(args_raw),
@@ -732,36 +793,17 @@ impl CmdEngine {
                     .unwrap_or_else(|| "ANDROID".to_string())
             }
             // Non-.exe Windows system utilities bridged natively to Android
-            "PING" => {
-                let target = tokenize(args_raw)
-                    .into_iter()
-                    .find(|t| !t.starts_with('-'))
-                    .unwrap_or_default();
-                if target.is_empty() {
-                    self.error_level = 1;
-                    "Usage: PING <host>".to_string()
-                } else {
-                    self.run_android_shell(&format!("ping -c 4 {}", shell_escape(&target)))
-                }
-            }
-            "IPCONFIG" => self.run_android_shell("ip addr show 2>/dev/null || ifconfig"),
+            "PING" => self.cmd_ping(args_raw),
+            "IPCONFIG" => self.cmd_ipconfig(args_raw),
             "TASKLIST" => self.run_android_shell("ps -A"),
             "SYSTEMINFO" => self.cmd_systeminfo(),
             "WINVER" => {
                 self.error_level = 0;
-                format!("Microsoft Windows 10.0.28000.3614\nCMD Rust Native on Android {}", self.android_ver)
+                format!("CMD Rust Native Engine (target spec: cmd.exe 10.0.28000.3614)\nHost OS: Android {} ({})", self.android_ver, self.model)
             }
             "NSLOOKUP" => self.cmd_nslookup(args_raw),
             "CURL" | "WGET" => self.cmd_curl(args_raw),
-            "TRACERT" => {
-                let target = tokenize(args_raw).into_iter().find(|t| !t.starts_with('-')).unwrap_or_default();
-                if target.is_empty() {
-                    self.error_level = 1;
-                    "Usage: TRACERT <host>".to_string()
-                } else {
-                    self.run_android_shell(&format!("traceroute -m 15 {} 2>/dev/null || ping -c 4 {}", shell_escape(&target), shell_escape(&target)))
-                }
-            }
+            "TRACERT" => self.cmd_tracert(args_raw),
             "PATHPING" => {
                 let target = tokenize(args_raw).into_iter().find(|t| !t.starts_with('-')).unwrap_or_default();
                 if target.is_empty() {
@@ -771,21 +813,13 @@ impl CmdEngine {
                     self.run_android_shell(&format!("ip route 2>/dev/null; echo ---; ping -c 4 {}", shell_escape(&target)))
                 }
             }
-            "NETSTAT" => self.cmd_netstat(),
+            "NETSTAT" => self.cmd_netstat(args_raw),
             "ARP" => fs::read_to_string("/proc/net/arp").unwrap_or_else(|_| self.run_android_shell("ip neigh")),
             "ROUTE" => self.run_android_shell("ip route 2>/dev/null || cat /proc/net/route"),
             "GETMAC" => self.cmd_getmac(),
             "TELNET" => self.cmd_telnet(args_raw),
             "NETSH" => self.run_android_shell("ip addr show 2>/dev/null; echo ---; ip route 2>/dev/null"),
-            "TASKKILL" => {
-                let pid = tokenize(args_raw).into_iter().find(|t| t.chars().all(|c| c.is_ascii_digit())).unwrap_or_default();
-                if pid.is_empty() {
-                    self.error_level = 1;
-                    "Usage: TASKKILL /PID <pid>".to_string()
-                } else {
-                    self.run_android_shell(&format!("kill {}", pid))
-                }
-            }
+            "TASKKILL" => self.cmd_taskkill(args_raw),
             "POWERCFG" => self.cmd_powercfg(),
             "TZUTIL" => self.run_android_shell("getprop persist.sys.timezone"),
             "XCOPY" | "ROBOCOPY" => self.cmd_xcopy(args_raw),
@@ -801,9 +835,15 @@ impl CmdEngine {
                 }
             }
             "FSUTIL" => self.cmd_fsutil(args_raw),
-            "CHKDSK" | "DISKPART" => self.run_android_shell("df -h"),
+            "CHKDSK" | "DISKPART" => {
+                self.error_level = 1;
+                format!("'{}' is not supported on Android (no raw block device access without root). Use 'FSUTIL' or 'SH df -h' to view free space.", upper)
+            }
             "ICACLS" | "CACLS" => self.cmd_icacls(args_raw),
-            "REPLACE" => self.cmd_copy(args_raw),
+            "REPLACE" => {
+                self.error_level = 1;
+                "REPLACE is not implemented separately. Use COPY /Y <src> <dst> or XCOPY.".to_string()
+            }
             "TAR" | "EXPAND" => self.run_android_shell(&format!("tar {}", args_raw)),
             "CLIP" => {
                 let text = stdin.unwrap_or(args_raw);
@@ -812,12 +852,7 @@ impl CmdEngine {
                 String::new()
             }
             "SETX" => self.cmd_setx(args_raw),
-            "CHOICE" => {
-                let msg = if args_raw.is_empty() { "[Y,N]? " } else { args_raw };
-                self.actions.push(format!("INPUT:ERRORLEVEL_CHOICE:{}", msg));
-                self.error_level = 0;
-                String::new()
-            }
+            "CHOICE" => self.cmd_choice(args_raw),
             "DOSKEY" => {
                 if args_raw.to_uppercase().contains("/HISTORY") {
                     self.error_level = 0;
@@ -828,10 +863,12 @@ impl CmdEngine {
                 }
             }
             "MODE" => {
-                self.error_level = 0;
-                "Status for device CON:\n  Lines: auto\n  Columns: auto\n  Code page: 65001".to_string()
+                self.error_level = 1;
+                "MODE is not supported on Android (no Win32 console/COM/LPT device driver). Font size can be adjusted in Settings.".to_string()
             }
             "REG" => self.cmd_reg(args_raw),
+            "PKG" => self.cmd_pkg(args_raw),
+            "DISPLAY" | "VIEWER" => self.cmd_display(args_raw),
             "FORMAT" => {
                 self.error_level = 1;
                 "FORMAT is disabled for safety on Android storage.".to_string()
@@ -841,8 +878,8 @@ impl CmdEngine {
                 "SHUTDOWN requires Android system/root privileges.".to_string()
             }
             "COMPACT" | "CIPHER" | "TAKEOWN" | "SC" | "SCHTASKS" => {
-                self.error_level = 0;
-                format!("{}: running in Android user sandbox (POSIX permissions apply).", upper)
+                self.error_level = 1;
+                format!("'{}' is a Windows-only OS tool and is not available on Android.", upper)
             }
             // Direct Linux shell gateway
             "SH" | "BASH" => {
@@ -2130,34 +2167,29 @@ impl CmdEngine {
 
     fn cmd_help(&mut self) -> String {
         self.error_level = 0;
-        "CMD Rust Native Engine (cmd.exe 10.0.28000.3614):
-\
-Core (45): ASSOC, BREAK, CALL, CD/CHDIR, CLS, COLOR, COPY, DATE, DEL/ERASE,
-\
+        "CMD Rust Native Engine (spec: cmd.exe 10.0.28000.3614)
+
+[Native Rust - Core CMD (45)]
+ASSOC, BREAK, CALL, CD/CHDIR, CLS, COLOR, COPY, DATE, DEL/ERASE,
 DIR, DPATH, ECHO, ENDLOCAL, EXIT, FOR (/L,/D,/R,/F), FTYPE, GOTO, IF, KEYS,
-\
 MD/MKDIR, MKLINK, MOVE, PATH, PAUSE, POPD, PROMPT, PUSHD, RD/RMDIR, REM,
-\
 REN/RENAME, SET (/A,/P), SETLOCAL, SHIFT, START, TIME, TITLE, TYPE, VER,
-\
 VERIFY, VOL
 
-\
-Network: PING, CURL, WGET, NSLOOKUP, TRACERT, PATHPING, IPCONFIG, NETSTAT,
-\
-ARP, ROUTE, GETMAC, TELNET, NETSH
+[Native Rust / Android API]
+CURL, WGET (HTTPS via Android HttpURLConnection; dukung -O / -o <file>)
+NSLOOKUP, TELNET, XCOPY, ROBOCOPY, TREE, WHERE, ATTRIB, FC, COMP,
+SUBST, LABEL, FSUTIL, ICACLS, FIND, FINDSTR, SORT, MORE, CLIP, SETX,
+CHOICE, DOSKEY (/HISTORY), REG (lokal), PKG (install plugin URL/file), DISPLAY/VIEWER (CMD Viewer :7777), CHCP, TIMEOUT, SYSTEMINFO,
+WINVER, WHOAMI, HOSTNAME, POWERCFG, ANDROID, HELP
 
-\
-System/File/Text: SYSTEMINFO, WINVER, TASKLIST, TASKKILL, POWERCFG, TZUTIL,
-\
-WHOAMI, HOSTNAME, XCOPY, ROBOCOPY, SUBST, LABEL, FSUTIL, CHKDSK, DISKPART,
-\
-TREE, WHERE, ATTRIB, ICACLS, FC, COMP, REPLACE, TAR, FIND, FINDSTR, SORT,
-\
-MORE, CLIP, SETX, CHOICE, DOSKEY, MODE, REG, CHCP, TIMEOUT, ANDROID, HELP
+[Android Shell Bridge (/system/bin/ - bukan format Windows)]
+PING, IPCONFIG, TRACERT, PATHPING, NETSTAT, ARP, ROUTE, GETMAC,
+NETSH, TASKLIST, TASKKILL, TZUTIL, TAR, SH <cmd>, !<cmd>
 
-\
-Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
+[Tidak didukung di Android]
+FORMAT, SHUTDOWN, CHKDSK, DISKPART, MODE, REPLACE,
+COMPACT, CIPHER, TAKEOWN, SC, SCHTASKS, file Windows .exe"
             .to_string()
     }
 
@@ -2186,38 +2218,62 @@ Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
     }
 
     fn cmd_curl(&mut self, args: &str) -> String {
-        if is_android_bin_exists("curl") {
-            return self.run_android_shell(&format!("curl -sL {}", args));
-        }
-        let Some(url) = tokenize(args).into_iter().find(|t| t.starts_with("http://")) else {
+        let toks = tokenize(args);
+        if toks.is_empty() {
             self.error_level = 1;
-            return "Android curl binary not found. Built-in fallback supports http:// URLs (HTTPS requires /system/bin/curl or START <url>).".to_string();
+            return "Usage: CURL [-O | -o <file>] <https://url>\nContoh: CURL -O https://example.com/file.txt".to_string();
+        }
+        let mut save_remote_name = false;
+        let mut out_file: Option<String> = None;
+        let mut url: Option<String> = None;
+        let mut i = 0;
+        while i < toks.len() {
+            let t = &toks[i];
+            if t == "-O" || t == "--remote-name" {
+                save_remote_name = true;
+            } else if t == "-o" || t == "--output" {
+                if i + 1 < toks.len() {
+                    out_file = Some(toks[i + 1].clone());
+                    i += 1;
+                }
+            } else if t.starts_with("http://") || t.starts_with("https://") {
+                url = Some(t.clone());
+            } else if !t.starts_with('-') && url.is_none() && t.contains('.') {
+                url = Some(format!("https://{}", t));
+            }
+            i += 1;
+        }
+        let Some(target_url) = url else {
+            self.error_level = 1;
+            return "URL tidak valid. Gunakan http:// atau https://\nContoh: CURL -O https://example.com/file.txt".to_string();
         };
-        let stripped = url.trim_start_matches("http://");
-        let (host_port, path) = match stripped.find('/') {
-            Some(i) => (&stripped[..i], &stripped[i..]),
-            None => (stripped, "/"),
-        };
-        let addr = if host_port.contains(':') {
-            host_port.to_string()
+        let save_path = if let Some(ref f) = out_file {
+            self.resolve_path(f).to_string_lossy().to_string()
+        } else if save_remote_name {
+            let name = target_url
+                .split('?')
+                .next()
+                .unwrap_or(&target_url)
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("download.bin");
+            self.resolve_path(name).to_string_lossy().to_string()
         } else {
-            format!("{}:80", host_port)
+            String::new()
         };
-        let host_hdr = host_port.split(':').next().unwrap_or(host_port);
-        match TcpStream::connect(&addr) {
-            Ok(mut stream) => {
-                let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n", path, host_hdr);
-                let _ = stream.write_all(req.as_bytes());
-                let mut buf = Vec::new();
-                let _ = stream.read_to_end(&mut buf);
-                self.error_level = 0;
-                let s = String::from_utf8_lossy(&buf);
-                s.split("\r\n\r\n").nth(1).unwrap_or(&s).chars().take(16384).collect()
-            }
-            Err(e) => {
-                self.error_level = 1;
-                format!("CURL error: {}", e)
-            }
+        // Delegate HTTPS/HTTP downloads to Android's native HttpURLConnection (TLS supported)
+        let payload = format!(
+            "{}|{}",
+            target_url.replace('\u{0002}', ""),
+            save_path.replace('\u{0002}', "")
+        );
+        self.actions.push(format!("FETCH:{}", payload));
+        self.error_level = 0;
+        if save_path.is_empty() {
+            format!("Fetching {} ...", target_url)
+        } else {
+            format!("Downloading {} -> {} ...", target_url, save_path)
         }
     }
 
@@ -2246,14 +2302,274 @@ Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
         }
     }
 
-    fn cmd_netstat(&mut self) -> String {
+    fn cmd_ping(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.is_empty() || toks.iter().any(|t| t == "/?" || t == "-?") {
+            self.error_level = 0;
+            return "Usage: PING [-n count] [-w timeout_ms] [-l size] <host>\nContoh: PING -n 4 8.8.8.8".to_string();
+        }
+        let mut count: u32 = 4;
+        let mut timeout_sec: u32 = 4;
+        let mut size: Option<u32> = None;
+        let mut target = String::new();
+        let mut i = 0;
+        while i < toks.len() {
+            let low = toks[i].to_lowercase();
+            if (low == "-n" || low == "/n" || low == "-c") && i + 1 < toks.len() {
+                if let Ok(v) = toks[i + 1].parse::<u32>() {
+                    count = v.clamp(1, 20);
+                }
+                i += 2;
+                continue;
+            } else if (low == "-w" || low == "/w") && i + 1 < toks.len() {
+                if let Ok(ms) = toks[i + 1].parse::<u32>() {
+                    timeout_sec = (ms / 1000).clamp(1, 30);
+                }
+                i += 2;
+                continue;
+            } else if (low == "-l" || low == "/l" || low == "-s") && i + 1 < toks.len() {
+                if let Ok(v) = toks[i + 1].parse::<u32>() {
+                    size = Some(v.clamp(16, 1472));
+                }
+                i += 2;
+                continue;
+            } else if !toks[i].starts_with('-') && !toks[i].starts_with('/') && target.is_empty() {
+                target = toks[i].clone();
+            }
+            i += 1;
+        }
+        if target.is_empty() {
+            self.error_level = 1;
+            return "Usage: PING [-n count] [-w timeout_ms] [-l size] <host>".to_string();
+        }
+        let mut cmd = format!("ping -c {} -W {}", count, timeout_sec);
+        if let Some(sz) = size {
+            cmd.push_str(&format!(" -s {}", sz));
+        }
+        cmd.push(' ');
+        cmd.push_str(&shell_escape(&target));
+        self.run_android_shell(&cmd)
+    }
+
+    fn cmd_tracert(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.is_empty() || toks.iter().any(|t| t == "/?" || t == "-?") {
+            self.error_level = 0;
+            return "Usage: TRACERT [-d] [-h max_hops] <host>".to_string();
+        }
+        let mut max_hops: u32 = 15;
+        let mut no_dns = false;
+        let mut target = String::new();
+        let mut i = 0;
+        while i < toks.len() {
+            let low = toks[i].to_lowercase();
+            if low == "-d" || low == "/d" {
+                no_dns = true;
+            } else if (low == "-h" || low == "/h" || low == "-m") && i + 1 < toks.len() {
+                if let Ok(v) = toks[i + 1].parse::<u32>() {
+                    max_hops = v.clamp(1, 30);
+                }
+                i += 1;
+            } else if !toks[i].starts_with('-') && !toks[i].starts_with('/') && target.is_empty() {
+                target = toks[i].clone();
+            }
+            i += 1;
+        }
+        if target.is_empty() {
+            self.error_level = 1;
+            return "Usage: TRACERT [-d] [-h max_hops] <host>".to_string();
+        }
+        let esc = shell_escape(&target);
+        let n_flag = if no_dns { " -n" } else { "" };
+        if is_android_bin_exists("traceroute") {
+            self.run_android_shell(&format!("traceroute -m {}{} {}", max_hops, n_flag, esc))
+        } else {
+            let mut out = format!("traceroute binary not found on Android; fallback PING ke {}:\n", target);
+            out.push_str(&self.run_android_shell(&format!("ping -c 4 {}", esc)));
+            out
+        }
+    }
+
+    fn cmd_ipconfig(&mut self, args: &str) -> String {
+        let upper = args.trim().to_uppercase();
+        if upper == "/?" || upper == "-?" {
+            self.error_level = 0;
+            return "Usage: IPCONFIG [/ALL]".to_string();
+        }
+        let show_all = upper.contains("/ALL");
+        let raw_ip = self.run_android_shell("ip -o addr show 2>/dev/null");
+        let dns1 = self.run_android_shell("getprop net.dns1 2>/dev/null").trim().to_string();
+        let dns2 = self.run_android_shell("getprop net.dns2 2>/dev/null").trim().to_string();
+        let mut lines = Vec::new();
+        lines.push("Android Network Configuration".to_string());
+        lines.push(String::new());
+        if !raw_ip.trim().is_empty() && !raw_ip.contains("not found") {
+            let mut current_if = String::new();
+            for row in raw_ip.lines() {
+                let parts: Vec<&str> = row.split_whitespace().collect();
+                if parts.len() < 4 {
+                    continue;
+                }
+                let iface = parts[1];
+                let fam = parts[2];
+                let addr = parts[3];
+                if !show_all && iface == "lo" {
+                    continue;
+                }
+                if iface != current_if {
+                    if !current_if.is_empty() {
+                        lines.push(String::new());
+                    }
+                    lines.push(format!("Adapter {}:", iface));
+                    current_if = iface.to_string();
+                    if show_all {
+                        let mac_path = format!("/sys/class/net/{}/address", iface);
+                        if let Ok(mac) = fs::read_to_string(mac_path) {
+                            lines.push(format!("   Physical Address. . . : {}", mac.trim().to_uppercase()));
+                        }
+                    }
+                }
+                if fam == "inet" {
+                    lines.push(format!("   IPv4 Address. . . . . : {}", addr));
+                } else if fam == "inet6" && show_all {
+                    lines.push(format!("   IPv6 Address. . . . . : {}", addr));
+                }
+            }
+        } else {
+            lines.push(self.run_android_shell("ifconfig 2>/dev/null"));
+        }
+        if show_all || !dns1.is_empty() || !dns2.is_empty() {
+            lines.push(String::new());
+            if !dns1.is_empty() {
+                lines.push(format!("DNS Server 1. . . . . . : {}", dns1));
+            }
+            if !dns2.is_empty() {
+                lines.push(format!("DNS Server 2. . . . . . : {}", dns2));
+            }
+        }
+        self.error_level = 0;
+        lines.join("\n")
+    }
+
+    fn cmd_netstat(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.iter().any(|t| t == "/?" || t == "-?") {
+            self.error_level = 0;
+            return "Usage: NETSTAT [-a] [-n] [-t] [-u]".to_string();
+        }
+        let show_all = toks.iter().any(|t| t.eq_ignore_ascii_case("-a") || t.eq_ignore_ascii_case("/a"));
+        let only_tcp = toks.iter().any(|t| t.eq_ignore_ascii_case("-t") || t.eq_ignore_ascii_case("/t"));
+        let only_udp = toks.iter().any(|t| t.eq_ignore_ascii_case("-u") || t.eq_ignore_ascii_case("/u"));
+        let inc_tcp = only_tcp || !only_udp;
+        let inc_udp = only_udp || !only_tcp;
+
+        let mut rows: Vec<String> = Vec::new();
+        rows.push(format!("{:<6} {:<22} {:<22} {}", "Proto", "Local Address", "Foreign Address", "State"));
+
+        let sources: Vec<(&str, &str)> = {
+            let mut v = Vec::new();
+            if inc_tcp {
+                v.push(("TCP", "/proc/net/tcp"));
+                v.push(("TCP6", "/proc/net/tcp6"));
+            }
+            if inc_udp {
+                v.push(("UDP", "/proc/net/udp"));
+                v.push(("UDP6", "/proc/net/udp6"));
+            }
+            v
+        };
+        let mut parsed_any = false;
+        for (proto, path) in sources {
+            if let Ok(content) = fs::read_to_string(path) {
+                parsed_any = true;
+                for line in content.lines().skip(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() < 4 {
+                        continue;
+                    }
+                    let state = decode_tcp_state(cols[3], proto.starts_with("UDP"));
+                    if !show_all && state == "LISTEN" {
+                        continue;
+                    }
+                    let local = decode_proc_addr(cols[1]);
+                    let remote = decode_proc_addr(cols[2]);
+                    rows.push(format!("{:<6} {:<22} {:<22} {}", proto, local, remote, state));
+                }
+            }
+        }
+        if parsed_any && rows.len() > 1 {
+            self.error_level = 0;
+            return rows.join("\n");
+        }
         let sh = self.run_android_shell("netstat -tuln 2>/dev/null || ss -tuln 2>/dev/null");
         if !sh.trim().is_empty() && !sh.contains("not found") {
             return sh;
         }
-        self.error_level = 0;
-        fs::read_to_string("/proc/net/tcp")
-            .unwrap_or_else(|_| "Network table unavailable.".to_string())
+        self.error_level = 1;
+        "Active connections table unavailable (Android SELinux restricted /proc/net).".to_string()
+    }
+
+    fn cmd_taskkill(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.is_empty() || toks.iter().any(|t| t == "/?" || t == "-?") {
+            self.error_level = 0;
+            return "Usage: TASKKILL [/F] /PID <pid> | /IM <process_name>".to_string();
+        }
+        let mut force = false;
+        let mut pid: Option<String> = None;
+        let mut image: Option<String> = None;
+        let mut i = 0;
+        while i < toks.len() {
+            let up = toks[i].to_uppercase();
+            if up == "/F" || up == "-F" {
+                force = true;
+            } else if (up == "/PID" || up == "-PID") && i + 1 < toks.len() {
+                pid = Some(toks[i + 1].clone());
+                i += 1;
+            } else if (up == "/IM" || up == "-IM") && i + 1 < toks.len() {
+                image = Some(toks[i + 1].clone());
+                i += 1;
+            } else if pid.is_none() && toks[i].chars().all(|c| c.is_ascii_digit()) {
+                pid = Some(toks[i].clone());
+            }
+            i += 1;
+        }
+        let sig = if force { "-9" } else { "-15" };
+        if let Some(p) = pid {
+            if !p.chars().all(|c| c.is_ascii_digit()) {
+                self.error_level = 1;
+                return format!("ERROR: Invalid PID '{}'.", p);
+            }
+            return self.run_android_shell(&format!("kill {} {}", sig, p));
+        }
+        if let Some(name) = image {
+            let ps = self.run_android_shell("ps -A -o PID,NAME 2>/dev/null || ps -A");
+            let needle = name.to_lowercase();
+            let mut matched = Vec::new();
+            for line in ps.lines().skip(1) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && parts[1].to_lowercase().contains(&needle) {
+                    if let Some(p) = parts.iter().find(|x| x.chars().all(|c| c.is_ascii_digit())) {
+                        matched.push((*p).to_string());
+                    }
+                }
+            }
+            if matched.is_empty() {
+                self.error_level = 1;
+                return format!("ERROR: The process \"{}\" not found.", name);
+            }
+            let mut out = Vec::new();
+            for p in matched {
+                let res = self.run_android_shell(&format!("kill {} {}", sig, p));
+                out.push(format!("Sent signal {} to PID {} ({}){}", sig, p, name, if res.trim().is_empty() { "" } else { ": " }));
+                if !res.trim().is_empty() {
+                    out.push(res.trim().to_string());
+                }
+            }
+            return out.join("\n");
+        }
+        self.error_level = 1;
+        "Usage: TASKKILL [/F] /PID <pid> | /IM <process_name>".to_string()
     }
 
     fn cmd_getmac(&mut self) -> String {
@@ -2368,6 +2684,141 @@ Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
         }
     }
 
+    fn cmd_choice(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.iter().any(|t| t == "/?" || t == "-?") {
+            self.error_level = 0;
+            return "Usage: CHOICE [/C choices] [/N] [/CS] [/M text]".to_string();
+        }
+        let mut choices = "YN".to_string();
+        let mut msg = String::new();
+        let mut hide_choices = false;
+        let mut case_sensitive = false;
+        let mut i = 0;
+        while i < toks.len() {
+            let up = toks[i].to_uppercase();
+            if up == "/C" && i + 1 < toks.len() {
+                choices = toks[i + 1].clone();
+                i += 1;
+            } else if up == "/M" && i + 1 < toks.len() {
+                msg = toks[i + 1].trim_matches('"').to_string();
+                i += 1;
+            } else if up == "/N" {
+                hide_choices = true;
+            } else if up == "/CS" {
+                case_sensitive = true;
+            } else if up == "/T" && i + 1 < toks.len() {
+                i += 1; // skip timeout value (interactive mobile prompt)
+            } else if up == "/D" && i + 1 < toks.len() {
+                i += 1;
+            }
+            i += 1;
+        }
+        let list_disp: String = choices.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
+        let prompt = if hide_choices {
+            if msg.is_empty() { "? ".to_string() } else { format!("{} ", msg) }
+        } else if msg.is_empty() {
+            format!("[{}]? ", list_disp)
+        } else {
+            format!("{} [{}]? ", msg, list_disp)
+        };
+        let cs_flag = if case_sensitive { "1" } else { "0" };
+        self.actions.push(format!(
+            "CHOICE:{}|{}|{}",
+            choices.replace('\u{0002}', ""),
+            cs_flag,
+            prompt.replace('\u{0002}', "")
+        ));
+        self.error_level = 0;
+        String::new()
+    }
+
+    fn cmd_pkg(&mut self, args: &str) -> String {
+        let toks = tokenize(args);
+        if toks.is_empty() || toks.iter().any(|t| t == "/?" || t == "-?" || t.eq_ignore_ascii_case("HELP")) {
+            self.error_level = 0;
+            return "Usage: PKG <command>\n  PKG LIST                  - Lihat plugin terpasang\n  PKG INSTALL <url|path>    - Install plugin (.bat/.cmd/.sh) dari URL HTTPS atau file lokal\n  PKG RUN <nama>            - Jalankan plugin\n  PKG REMOVE <nama>         - Hapus plugin".to_string();
+        }
+        let sub = toks[0].to_uppercase();
+        match sub.as_str() {
+            "LIST" | "LS" => {
+                self.actions.push("PKG:LIST|".to_string());
+                self.error_level = 0;
+                String::new()
+            }
+            "INSTALL" | "ADD" => {
+                if toks.len() < 2 {
+                    self.error_level = 1;
+                    return "Usage: PKG INSTALL <https://url atau path file>".to_string();
+                }
+                let src = toks[1].trim_matches('"');
+                let target = if src.starts_with("http://") || src.starts_with("https://") || src.contains("://") {
+                    src.to_string()
+                } else {
+                    let p = self.resolve_path(src);
+                    if p.exists() {
+                        p.to_string_lossy().to_string()
+                    } else {
+                        src.to_string()
+                    }
+                };
+                self.actions.push(format!("PKG:INSTALL|{}", target.replace('\u{0002}', "")));
+                self.error_level = 0;
+                format!("Installing plugin from {} ...", target)
+            }
+            "REMOVE" | "RM" | "DEL" | "UNINSTALL" => {
+                if toks.len() < 2 {
+                    self.error_level = 1;
+                    return "Usage: PKG REMOVE <nama_plugin>".to_string();
+                }
+                let name = toks[1].trim_matches('"');
+                self.actions.push(format!("PKG:REMOVE|{}", name.replace('\u{0002}', "")));
+                self.error_level = 0;
+                String::new()
+            }
+            "RUN" => {
+                if toks.len() < 2 {
+                    self.error_level = 1;
+                    return "Usage: PKG RUN <nama_plugin>".to_string();
+                }
+                let name = toks[1].trim_matches('"');
+                self.actions.push(format!("PKG:RUN|{}", name.replace('\u{0002}', "")));
+                self.error_level = 0;
+                String::new()
+            }
+            _ => {
+                self.error_level = 1;
+                format!("Unknown PKG command '{}'. Use PKG HELP.", sub)
+            }
+        }
+    }
+
+    fn cmd_display(&mut self, args: &str) -> String {
+        let trimmed = args.trim();
+        let upper = trimmed.to_uppercase();
+        if upper == "/?" || upper == "-?" || upper == "HELP" {
+            self.error_level = 0;
+            return "Usage: DISPLAY <OPEN | TEST | SEND <cmd>>\n  DISPLAY OPEN          - Buka aplikasi CMD Viewer\n  DISPLAY TEST          - Kirim frame tes ke 127.0.0.1:7777\n  DISPLAY SEND <cmd>    - Kirim perintah gambar (RECT/TEXT/CLEAR/PRESENT)".to_string();
+        }
+        if trimmed.is_empty() || upper == "OPEN" {
+            self.actions.push("VIEWER:OPEN|".to_string());
+            self.error_level = 0;
+            return "Opening CMD Viewer (com.cmdport.viewer)...".to_string();
+        }
+        if upper == "TEST" {
+            self.actions.push("VIEWER:TEST|".to_string());
+            self.error_level = 0;
+            return "Sending test frame to CMD Viewer 127.0.0.1:7777...".to_string();
+        }
+        if let Some(rest) = trimmed.strip_prefix("SEND ").or_else(|| trimmed.strip_prefix("send ")) {
+            self.actions.push(format!("VIEWER:SEND|{}", rest.replace('\u{0002}', "")));
+            self.error_level = 0;
+            return format!("Sent to CMD Viewer: {}", rest);
+        }
+        self.error_level = 1;
+        "Usage: DISPLAY <OPEN | TEST | SEND <cmd>>".to_string()
+    }
+
     fn cmd_setx(&mut self, args: &str) -> String {
         let toks = tokenize(args);
         if toks.len() < 2 {
@@ -2478,12 +2929,18 @@ Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
         let lines: Vec<String> = content.lines().map(|l| l.trim().to_string()).collect();
         let mut labels: BTreeMap<String, usize> = BTreeMap::new();
         for (idx, line) in lines.iter().enumerate() {
+            if line.starts_with("::") {
+                continue; // :: is a comment in batch files, not a label
+            }
             if let Some(rest) = line.strip_prefix(':') {
-                labels.insert(rest.trim().to_uppercase(), idx);
+                let name = rest.trim().split_whitespace().next().unwrap_or("");
+                if !name.is_empty() {
+                    labels.insert(name.to_uppercase(), idx);
+                }
             }
         }
         let mut cur_args = args.to_vec();
-        let mut call_stack: Vec<usize> = Vec::new();
+        let mut call_stack: Vec<(usize, Vec<String>)> = Vec::new();
         let mut pc = 0usize;
         let mut guard = 0usize;
         let mut out = String::new();
@@ -2491,14 +2948,42 @@ Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        let file_full = path.to_string_lossy().to_string();
+        let file_dir = path
+            .parent()
+            .map(|p| {
+                let s = p.to_string_lossy().to_string();
+                if s.ends_with('/') || s.ends_with('\\') { s } else { format!("{}/", s) }
+            })
+            .unwrap_or_default();
+        let file_stem = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let file_ext = path
+            .extension()
+            .map(|n| format!(".{}", n.to_string_lossy()))
+            .unwrap_or_default();
 
-        while pc < lines.len() && guard < 2000 {
+        while pc < lines.len() && guard < 10000 {
             guard += 1;
-            let mut line = lines[pc].clone();
+            let raw_cur = lines[pc].clone();
+            if raw_cur.is_empty() || raw_cur.starts_with("::") {
+                pc += 1;
+                continue;
+            }
+            let mut line = raw_cur;
             line = line.replace("%*", &cur_args.join(" "));
             for (i, a) in cur_args.iter().enumerate() {
+                let unquoted = a.trim_matches('"');
+                line = line.replace(&format!("%~{}", i + 1), unquoted);
                 line = line.replace(&format!("%{}", i + 1), a);
             }
+            line = line.replace("%~dp0", &file_dir);
+            line = line.replace("%~f0", &file_full);
+            line = line.replace("%~nx0", &file_name);
+            line = line.replace("%~n0", &file_stem);
+            line = line.replace("%~x0", &file_ext);
             line = line.replace("%0", &file_name);
 
             if line.eq_ignore_ascii_case("SHIFT") {
@@ -2509,14 +2994,16 @@ Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
                 continue;
             }
             if line.len() >= 6 && line[..6].eq_ignore_ascii_case("CALL :") {
-                let lbl = line[6..]
-                    .trim()
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_uppercase();
+                let rest = line[6..].trim();
+                let mut parts = tokenize(rest);
+                let lbl = if parts.is_empty() {
+                    String::new()
+                } else {
+                    parts.remove(0).to_uppercase()
+                };
                 if let Some(&target) = labels.get(&lbl) {
-                    call_stack.push(pc + 1);
+                    call_stack.push((pc + 1, cur_args));
+                    cur_args = parts;
                     pc = target + 1;
                     continue;
                 }
@@ -2524,7 +3011,8 @@ Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
             if line.len() >= 5 && line[..5].eq_ignore_ascii_case("GOTO ") {
                 let lbl = line[5..].trim().trim_start_matches(':').to_uppercase();
                 if lbl == "EOF" {
-                    if let Some(ret) = call_stack.pop() {
+                    if let Some((ret, saved_args)) = call_stack.pop() {
+                        cur_args = saved_args;
                         pc = ret;
                         continue;
                     }
@@ -2546,7 +3034,8 @@ Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
                 }
             }
             if line.len() >= 7 && line[..7].eq_ignore_ascii_case("EXIT /B") {
-                if let Some(ret) = call_stack.pop() {
+                if let Some((ret, saved_args)) = call_stack.pop() {
+                    cur_args = saved_args;
                     pc = ret;
                     continue;
                 }
@@ -3128,6 +3617,11 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_setVar(
         .unwrap_or_default();
     if let Ok(mut guard) = ENGINE.lock() {
         if let Some(eng) = guard.as_mut() {
+            if k.eq_ignore_ascii_case("ERRORLEVEL") {
+                if let Ok(code) = v.trim().parse::<i32>() {
+                    eng.error_level = code;
+                }
+            }
             eng.set_env(&k, &v);
         }
     }
@@ -3167,5 +3661,111 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_refreshRoot(
                 }
             }
         }
+    }
+}
+
+fn decode_tcp_state(hex: &str, is_udp: bool) -> &'static str {
+    if is_udp {
+        return match hex {
+            "07" => "OPEN",
+            "01" => "ESTABLISHED",
+            _ => "STATELESS",
+        };
+    }
+    match hex {
+        "01" => "ESTABLISHED",
+        "02" => "SYN_SENT",
+        "03" => "SYN_RECV",
+        "04" => "FIN_WAIT1",
+        "05" => "FIN_WAIT2",
+        "06" => "TIME_WAIT",
+        "07" => "CLOSE",
+        "08" => "CLOSE_WAIT",
+        "09" => "LAST_ACK",
+        "0A" => "LISTEN",
+        "0B" => "CLOSING",
+        _ => "UNKNOWN",
+    }
+}
+
+fn decode_proc_addr(raw: &str) -> String {
+    let Some((ip_hex, port_hex)) = raw.split_once(':') else {
+        return raw.to_string();
+    };
+    let port = u16::from_str_radix(port_hex, 16).unwrap_or(0);
+    if ip_hex.len() == 8 {
+        let b0 = u8::from_str_radix(&ip_hex[6..8], 16).unwrap_or(0);
+        let b1 = u8::from_str_radix(&ip_hex[4..6], 16).unwrap_or(0);
+        let b2 = u8::from_str_radix(&ip_hex[2..4], 16).unwrap_or(0);
+        let b3 = u8::from_str_radix(&ip_hex[0..2], 16).unwrap_or(0);
+        format!("{}.{}.{}.{}:{}", b0, b1, b2, b3, port)
+    } else {
+        format!("[ipv6]:{}", port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_engine() -> CmdEngine {
+        CmdEngine::new("/tmp", "/tmp", "Infinix Test", "10", false)
+    }
+
+    #[test]
+    fn test_decode_proc_net() {
+        // 0100007F -> 127.0.0.1, 0050 -> port 80
+        assert_eq!(decode_proc_addr("0100007F:0050"), "127.0.0.1:80");
+        assert_eq!(decode_proc_addr("00000000000000000000000000000000:01BB"), "[ipv6]:443");
+        assert_eq!(decode_tcp_state("0A", false), "LISTEN");
+        assert_eq!(decode_tcp_state("01", false), "ESTABLISHED");
+        assert_eq!(decode_tcp_state("07", true), "OPEN");
+    }
+
+    #[test]
+    fn test_var_expansion_and_modifiers() {
+        let mut eng = test_engine();
+        eng.run_line("SET GREET=HelloWorld", false);
+        assert_eq!(eng.expand_vars("%GREET%"), "HelloWorld");
+        assert_eq!(eng.expand_vars("%GREET:~0,5%"), "Hello");
+        assert_eq!(eng.expand_vars("%GREET:~-5%"), "World");
+        assert_eq!(eng.expand_vars("%GREET:World=Rust%"), "HelloRust");
+
+        eng.delayed_expansion = true;
+        eng.error_level = 7;
+        assert_eq!(eng.expand_vars("!ERRORLEVEL!"), "7");
+        assert_eq!(eng.expand_vars("!GREET:~0,5!"), "Hello");
+    }
+
+    #[test]
+    fn test_honest_stubs_and_safety() {
+        let mut eng = test_engine();
+        let w = eng.run_line("WINVER", false);
+        assert!(w.contains("Android"));
+        for cmd in ["FORMAT C:", "COMPACT", "MODE", "CHKDSK", "DISKPART", "SC"] {
+            let _ = eng.run_line(cmd, false);
+            assert_eq!(eng.error_level, 1, "Expected error_level=1 for {}", cmd);
+        }
+        eng.actions.clear();
+        let s = eng.run_line("START file_tidak_ada_xyz123", false);
+        assert!(s.contains("cannot find the file"), "Got: {}", s);
+        assert!(eng.actions.is_empty());
+    }
+
+    #[test]
+    fn test_curl_and_choice_actions() {
+        let mut eng = test_engine();
+        eng.actions.clear();
+        let _ = eng.run_line("CURL -O https://example.com/test.txt", false);
+        assert!(eng.actions.iter().any(|a| a.starts_with("FETCH:https://example.com/test.txt|")));
+
+        eng.actions.clear();
+        let _ = eng.run_line("CURL -O invalid", false);
+        assert_eq!(eng.error_level, 1);
+        assert!(eng.actions.is_empty());
+
+        eng.actions.clear();
+        let _ = eng.run_line("CHOICE /C ABC /M \"Pilih\"", false);
+        assert!(eng.actions.iter().any(|a| a == "CHOICE:ABC|0|Pilih [A,B,C]? "));
     }
 }
