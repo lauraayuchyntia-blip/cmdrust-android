@@ -66,12 +66,12 @@ class PluginManager(context: Context) {
                     "# @name: Linux Desktop Helper (XFCE/LXDE/Openbox)\n" +
                     "# @version: 1.0\n" +
                     "# @desc: Optimasi low-RAM untuk Termux-X11 / proot di Helio A25\n" +
-                    "DE=\"${1:-xfce}\"\n" +
+                    "DE=\"\${1:-xfce}\"\n" +
                     "export DISPLAY=:0\n" +
                     "export LIBGL_ALWAYS_SOFTWARE=1\n" +
                     "export GALLIUM_DRIVER=llvmpipe\n" +
-                    "echo \"Desktop preset: $DE | Resolusi disarankan: 1280x720 (compositor off)\"\n" +
-                    "case \"$DE\" in\n" +
+                    "echo \"Desktop preset: \$DE | Resolusi disarankan: 1280x720 (compositor off)\"\n" +
+                    "case \"\$DE\" in\n" +
                     "  xfce)\n" +
                     "    echo \"Jalankan di Termux/proot: xfconf-query -c xfwm4 -p /general/use_compositing -s false && startxfce4\"\n" +
                     "    ;;\n" +
@@ -112,7 +112,7 @@ class PluginManager(context: Context) {
             title = "Android Shell Tool (.sh)",
             defaultName = "shell_tool.sh",
             ext = "sh",
-            code = "#!/system/bin/sh\n# @name: Shell Tool\n# @version: 1.0\n# @desc: Skrip utilitas Android shell\necho \"Android: $(getprop ro.build.version.release)\"\ndf -h\n"
+            code = "#!/system/bin/sh\n# @name: Shell Tool\n# @version: 1.0\n# @desc: Skrip utilitas Android shell\necho \"Android: \$(getprop ro.build.version.release)\"\ndf -h\n"
         ),
         PluginTemplate(
             title = "Network Checker (.bat)",
