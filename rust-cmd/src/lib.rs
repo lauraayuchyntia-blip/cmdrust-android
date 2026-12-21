@@ -4,9 +4,12 @@ use jni::JNIEnv;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static ENGINE: Mutex<Option<CmdEngine>> = Mutex::new(None);
 
@@ -55,45 +58,45 @@ impl CmdEngine {
         };
 
         let mut env = BTreeMap::new();
-        env.insert("COMSPEC".into(), "C:\\Windows\\system32\\cmd.exe".into());
-        env.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
-        env.insert("PATH".into(), "C:\\Windows\\system32;C:\\Windows".into());
-        env.insert("PROMPT".into(), "$P$G".into());
-        env.insert("CMDEXTVERSION".into(), "2".into());
-        env.insert("OS".into(), "Windows_NT".into());
-        env.insert("USERPROFILE".into(), "C:\\Users\\Android".into());
-        env.insert("USERNAME".into(), "Android".into());
-        env.insert("COMPUTERNAME".into(), model.replace(' ', "_").to_uppercase());
-        env.insert("SYSTEMROOT".into(), "C:\\Windows".into());
-        env.insert("WINDIR".into(), "C:\\Windows".into());
-        env.insert("HOME".into(), start_dir.to_string_lossy().to_string());
+        env.insert("COMSPEC".to_string(), "C:\\Windows\\system32\\cmd.exe".to_string());
+        env.insert("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string());
+        env.insert("PATH".to_string(), "C:\\Windows\\system32;C:\\Windows;/system/bin".to_string());
+        env.insert("PROMPT".to_string(), "$P$G".to_string());
+        env.insert("CMDEXTVERSION".to_string(), "2".to_string());
+        env.insert("OS".to_string(), "Windows_NT".to_string());
+        env.insert("USERPROFILE".to_string(), "C:\\Users\\Android".to_string());
+        env.insert("USERNAME".to_string(), "Android".to_string());
+        env.insert("COMPUTERNAME".to_string(), model.replace(' ', "_").to_uppercase());
+        env.insert("SYSTEMROOT".to_string(), "C:\\Windows".to_string());
+        env.insert("WINDIR".to_string(), "C:\\Windows".to_string());
+        env.insert("HOME".to_string(), start_dir.to_string_lossy().to_string());
 
         let mut assoc = BTreeMap::new();
-        assoc.insert(".txt".into(), "txtfile".into());
-        assoc.insert(".log".into(), "txtfile".into());
-        assoc.insert(".bat".into(), "batfile".into());
-        assoc.insert(".cmd".into(), "cmdfile".into());
-        assoc.insert(".jpg".into(), "jpegfile".into());
-        assoc.insert(".jpeg".into(), "jpegfile".into());
-        assoc.insert(".png".into(), "pngfile".into());
-        assoc.insert(".pdf".into(), "pdffile".into());
-        assoc.insert(".apk".into(), "apkfile".into());
+        assoc.insert(".txt".to_string(), "txtfile".to_string());
+        assoc.insert(".log".to_string(), "txtfile".to_string());
+        assoc.insert(".bat".to_string(), "batfile".to_string());
+        assoc.insert(".cmd".to_string(), "cmdfile".to_string());
+        assoc.insert(".jpg".to_string(), "jpegfile".to_string());
+        assoc.insert(".jpeg".to_string(), "jpegfile".to_string());
+        assoc.insert(".png".to_string(), "pngfile".to_string());
+        assoc.insert(".pdf".to_string(), "pdffile".to_string());
+        assoc.insert(".apk".to_string(), "apkfile".to_string());
 
         let mut ftype = BTreeMap::new();
-        ftype.insert("txtfile".into(), "android.intent.action.VIEW \"%1\"".into());
-        ftype.insert("batfile".into(), "C:\\Windows\\system32\\cmd.exe /c \"%1\" %*".into());
-        ftype.insert("cmdfile".into(), "C:\\Windows\\system32\\cmd.exe /c \"%1\" %*".into());
-        ftype.insert("jpegfile".into(), "android.intent.action.VIEW \"%1\"".into());
-        ftype.insert("pngfile".into(), "android.intent.action.VIEW \"%1\"".into());
-        ftype.insert("pdffile".into(), "android.intent.action.VIEW \"%1\"".into());
-        ftype.insert("apkfile".into(), "android.intent.action.VIEW \"%1\"".into());
+        ftype.insert("txtfile".to_string(), "android.intent.action.VIEW \"%1\"".to_string());
+        ftype.insert("batfile".to_string(), "C:\\Windows\\system32\\cmd.exe /c \"%1\" %*".to_string());
+        ftype.insert("cmdfile".to_string(), "C:\\Windows\\system32\\cmd.exe /c \"%1\" %*".to_string());
+        ftype.insert("jpegfile".to_string(), "android.intent.action.VIEW \"%1\"".to_string());
+        ftype.insert("pngfile".to_string(), "android.intent.action.VIEW \"%1\"".to_string());
+        ftype.insert("pdffile".to_string(), "android.intent.action.VIEW \"%1\"".to_string());
+        ftype.insert("apkfile".to_string(), "android.intent.action.VIEW \"%1\"".to_string());
 
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9E3779B97F4A7C15);
 
-        Self {
+        let mut eng = Self {
             env,
             assoc,
             ftype,
@@ -115,7 +118,64 @@ impl CmdEngine {
             error_level: 0,
             actions: Vec::new(),
             rand_state: seed,
+        };
+        eng.load_persisted_maps();
+        eng
+    }
+
+    fn assoc_file(&self) -> PathBuf {
+        self.d_root.join(".cmd_assoc.ini")
+    }
+
+    fn ftype_file(&self) -> PathBuf {
+        self.d_root.join(".cmd_ftype.ini")
+    }
+
+    fn load_persisted_maps(&mut self) {
+        if let Ok(text) = fs::read_to_string(self.assoc_file()) {
+            for line in text.lines() {
+                if let Some(eq) = line.find('=') {
+                    let k = line[..eq].trim().to_lowercase();
+                    let v = line[eq + 1..].trim().to_string();
+                    if !k.is_empty() && !v.is_empty() {
+                        self.assoc.insert(k, v);
+                    }
+                }
+            }
         }
+        if let Ok(text) = fs::read_to_string(self.ftype_file()) {
+            for line in text.lines() {
+                if let Some(eq) = line.find('=') {
+                    let k = line[..eq].trim().to_string();
+                    let v = line[eq + 1..].trim().to_string();
+                    if !k.is_empty() && !v.is_empty() {
+                        self.ftype.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_assoc(&self) {
+        let _ = fs::create_dir_all(&self.d_root);
+        let body = self
+            .assoc
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<String>>()
+            .join("\n");
+        let _ = fs::write(self.assoc_file(), body);
+    }
+
+    fn save_ftype(&self) {
+        let _ = fs::create_dir_all(&self.d_root);
+        let body = self
+            .ftype
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<String>>()
+            .join("\n");
+        let _ = fs::write(self.ftype_file(), body);
     }
 
     fn next_rand(&mut self) -> u32 {
@@ -131,12 +191,11 @@ impl CmdEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let time_of_day = secs % 86400;
-        let hour = time_of_day / 3600;
-        let min = (time_of_day % 3600) / 60;
-        let sec = time_of_day % 60;
+        let tod = secs % 86400;
+        let hour = tod / 3600;
+        let min = (tod % 3600) / 60;
+        let sec = tod % 60;
 
-        // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
         let z = (secs / 86400) as i64 + 719468;
         let era = if z >= 0 { z } else { z - 146096 } / 146097;
         let doe = (z - era * 146097) as u64;
@@ -186,7 +245,7 @@ impl CmdEngine {
     fn resolve_path(&self, input: &str) -> PathBuf {
         let clean = input.trim().trim_matches('"');
         if clean.starts_with('/') {
-            return PathBuf::from(clean);
+            return normalize_path(Path::new(clean));
         }
         let bytes = clean.as_bytes();
         if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
@@ -201,7 +260,7 @@ impl CmdEngine {
             return if trimmed.is_empty() {
                 base.clone()
             } else {
-                base.join(trimmed)
+                normalize_path(&base.join(trimmed))
             };
         }
         if clean == "\\" {
@@ -214,7 +273,9 @@ impl CmdEngine {
     fn get_prompt(&self) -> String {
         let tpl = self.env.get("PROMPT").map(|s| s.as_str()).unwrap_or("$P$G");
         let vp = self.to_virtual_path(&self.current_dir);
-        let drive = vp.chars().take(2).collect::<String>();
+        let drive: String = vp.chars().take(2).collect();
+        let date = Self::format_date();
+        let time = Self::format_time();
         tpl.replace("$P", &vp)
             .replace("$p", &vp)
             .replace("$G", ">")
@@ -225,10 +286,10 @@ impl CmdEngine {
             .replace("$b", "|")
             .replace("$N", &drive)
             .replace("$n", &drive)
-            .replace("$D", &Self::format_date())
-            .replace("$d", &Self::format_date())
-            .replace("$T", &Self::format_time())
-            .replace("$t", &Self::format_time())
+            .replace("$D", &date)
+            .replace("$d", &date)
+            .replace("$T", &time)
+            .replace("$t", &time)
             .replace("$Q", "=")
             .replace("$S", " ")
             .replace("$V", "Microsoft Windows [Version 10.0.28000.3614]")
@@ -303,6 +364,11 @@ impl CmdEngine {
             self.history.push(trimmed.to_string());
         }
 
+        // Direct Linux shell escape: !command
+        if let Some(sh_cmd) = trimmed.strip_prefix('!') {
+            return self.run_android_shell(sh_cmd.trim());
+        }
+
         let segments = split_chained(trimmed);
         let mut out = String::new();
         for (idx, (op, seg)) in segments.into_iter().enumerate() {
@@ -340,15 +406,51 @@ impl CmdEngine {
         if line.is_empty() {
             return String::new();
         }
-        let (cmd_part, target, append) = parse_redirect(line);
-        let expanded = self.expand_vars(cmd_part.trim());
-        let output = self.run_single(&expanded, stdin);
-        if let Some(t) = target {
+        let redir = parse_redirects(line);
+        let effective_stdin: Option<String> = match &redir.in_file {
+            Some(in_path) => match fs::read_to_string(self.resolve_path(in_path)) {
+                Ok(c) => Some(c),
+                Err(_) => {
+                    self.error_level = 1;
+                    return format!("The system cannot find the file specified: {}", in_path);
+                }
+            },
+            None => stdin.map(|s| s.to_string()),
+        };
+
+        let expanded = self.expand_vars(redir.cmd.trim());
+        let output = self.run_single(&expanded, effective_stdin.as_deref());
+
+        if let Some(err_path) = redir.err_file {
+            let p = self.resolve_path(&err_path);
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let content = if self.error_level != 0 {
+                format!("{}\n", output)
+            } else {
+                String::new()
+            };
+            let _ = if redir.err_append {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                    .and_then(|mut f| f.write_all(content.as_bytes()))
+            } else {
+                fs::write(&p, content)
+            };
+            if self.error_level != 0 && redir.out_file.is_none() {
+                return String::new();
+            }
+        }
+
+        if let Some(t) = redir.out_file {
             let path = self.resolve_path(&t);
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let res = if append {
+            let res = if redir.out_append {
                 fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -393,11 +495,14 @@ impl CmdEngine {
         match upper.as_str() {
             "ECHO" | "ECHO." => self.cmd_echo(cmd_name, args_raw),
             "CLS" => {
-                self.actions.push("CLS".into());
+                self.actions.push("CLS".to_string());
                 self.error_level = 0;
                 String::new()
             }
             "DIR" => self.cmd_dir(args_raw),
+            "TREE" => self.cmd_tree(args_raw),
+            "WHERE" => self.cmd_where(args_raw),
+            "ATTRIB" => self.cmd_attrib(args_raw),
             "CD" | "CHDIR" => self.cmd_cd(args_raw),
             "MD" | "MKDIR" => self.cmd_mkdir(args_raw),
             "RD" | "RMDIR" => self.cmd_rmdir(args_raw),
@@ -406,6 +511,7 @@ impl CmdEngine {
             "MOVE" => self.cmd_move(args_raw),
             "REN" | "RENAME" => self.cmd_rename(args_raw),
             "DEL" | "ERASE" => self.cmd_del(args_raw),
+            "FC" | "COMP" => self.cmd_fc(args_raw),
             "SET" => self.cmd_set(args_raw),
             "SETLOCAL" => {
                 self.local_stack.push(EnvSnapshot {
@@ -462,7 +568,7 @@ impl CmdEngine {
             "DPATH" => {
                 if args_raw.is_empty() {
                     if self.dpath_value.is_empty() {
-                        "No data search path specified.".into()
+                        "No data search path specified.".to_string()
                     } else {
                         format!("DPATH={}", self.dpath_value)
                     }
@@ -491,7 +597,7 @@ impl CmdEngine {
             "COLOR" => self.cmd_color(args_raw),
             "VER" => {
                 self.error_level = 0;
-                "Microsoft Windows [Version 10.0.28000.3614]".into()
+                "Microsoft Windows [Version 10.0.28000.3614]".to_string()
             }
             "VOL" => self.cmd_vol(args_raw),
             "DATE" => {
@@ -512,14 +618,25 @@ impl CmdEngine {
                     format!("The current time is: {}", t)
                 }
             }
+            "TIMEOUT" | "SLEEP" => {
+                let secs = tokenize(args_raw)
+                    .into_iter()
+                    .find_map(|tok| tok.parse::<u64>().ok())
+                    .unwrap_or(1)
+                    .min(30);
+                thread::sleep(Duration::from_secs(secs));
+                self.error_level = 0;
+                String::new()
+            }
             "PAUSE" => {
                 self.error_level = 0;
-                self.actions.push("PAUSE:Press any key to continue . . . ".into());
+                self.actions
+                    .push("PAUSE:Press any key to continue . . . ".to_string());
                 String::new()
             }
             "REM" => {
                 if args_raw.trim() == "/?" {
-                    "Records comments (remarks) in a batch file.\n\n  REM [comment]".into()
+                    "Records comments (remarks) in a batch file.\n\n  REM [comment]".to_string()
                 } else {
                     self.error_level = 0;
                     String::new()
@@ -535,7 +652,7 @@ impl CmdEngine {
             "CALL" => self.cmd_call(args_raw),
             "GOTO" => {
                 self.error_level = 1;
-                "GOTO is valid only inside batch scripts (.bat/.cmd).".into()
+                "GOTO is valid only inside batch scripts (.bat/.cmd).".to_string()
             }
             "SHIFT" => {
                 self.error_level = 0;
@@ -544,9 +661,10 @@ impl CmdEngine {
             "START" => {
                 let target = args_raw.trim().trim_matches('"');
                 if target.is_empty() {
-                    "Usage: START <url or file path>".into()
+                    "Usage: START <url or file path>".to_string()
                 } else {
-                    let resolved = if target.starts_with("http://") || target.starts_with("https://") {
+                    let resolved = if target.starts_with("http://") || target.starts_with("https://")
+                    {
                         target.to_string()
                     } else {
                         self.resolve_path(target).to_string_lossy().to_string()
@@ -561,7 +679,7 @@ impl CmdEngine {
                 let clean = args_raw.replace("/B", "").replace("/b", "");
                 self.error_level = clean.trim().parse::<i32>().unwrap_or(0);
                 if !args_raw.to_uppercase().contains("/B") {
-                    self.actions.push("EXIT".into());
+                    self.actions.push("EXIT".to_string());
                 }
                 String::new()
             }
@@ -579,7 +697,34 @@ impl CmdEngine {
             }
             "HOSTNAME" => {
                 self.error_level = 0;
-                self.env.get("COMPUTERNAME").cloned().unwrap_or_else(|| "ANDROID".into())
+                self.env
+                    .get("COMPUTERNAME")
+                    .cloned()
+                    .unwrap_or_else(|| "ANDROID".to_string())
+            }
+            // Non-.exe Windows system utilities bridged natively to Android
+            "PING" => {
+                let target = tokenize(args_raw)
+                    .into_iter()
+                    .find(|t| !t.starts_with('-'))
+                    .unwrap_or_default();
+                if target.is_empty() {
+                    self.error_level = 1;
+                    "Usage: PING <host>".to_string()
+                } else {
+                    self.run_android_shell(&format!("ping -c 4 {}", shell_escape(&target)))
+                }
+            }
+            "IPCONFIG" => self.run_android_shell("ip addr show 2>/dev/null || ifconfig"),
+            "TASKLIST" => self.run_android_shell("ps -A"),
+            "SYSTEMINFO" => self.cmd_systeminfo(),
+            // Direct Linux shell gateway
+            "SH" | "BASH" => {
+                if args_raw.is_empty() {
+                    "Usage: SH <perintah Linux Android> (contoh: SH ls -la, SH getprop)".to_string()
+                } else {
+                    self.run_android_shell(args_raw)
+                }
             }
             "ANDROID" => self.cmd_android(),
             "HELP" => self.cmd_help(),
@@ -589,14 +734,72 @@ impl CmdEngine {
                     return self.switch_drive(ub[0] as char);
                 }
                 if let Some(script) = self.resolve_script(cmd_name) {
-                    let args = tokenize(args_raw);
-                    return self.run_batch_file(&script, &args);
+                    let ext = script
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if ext == "bat" || ext == "cmd" {
+                        let args = tokenize(args_raw);
+                        return self.run_batch_file(&script, &args);
+                    } else if ext == "sh" {
+                        let escaped = shell_escape(&script.to_string_lossy());
+                        let rest = args_raw;
+                        return self.run_android_shell(&format!("sh {} {}", escaped, rest));
+                    } else if ext == "ps1" || ext == "vbs" {
+                        self.error_level = 1;
+                        return format!(
+                            "File .{} terdeteksi, tetapi runtime PowerShell/VBScript Windows tidak tersedia di Android.",
+                            ext
+                        );
+                    }
+                }
+                // Automatic fallback to Android /system/bin commands (ls, cat, uname, df, etc.)
+                if is_android_bin_exists(cmd_name) {
+                    return self.run_android_shell(line);
+                }
+                if cmd_name.to_lowercase().ends_with(".exe") {
+                    self.error_level = 9009;
+                    return format!(
+                        "'{}' is a Windows PE executable (.exe) and cannot run natively on Android.",
+                        cmd_name
+                    );
                 }
                 self.error_level = 9009;
                 format!(
                     "'{}' is not recognized as an internal or external command,\noperable program or batch file.",
                     cmd_name
                 )
+            }
+        }
+    }
+
+    fn run_android_shell(&mut self, cmd: &str) -> String {
+        match Command::new("/system/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(&self.current_dir)
+            .output()
+        {
+            Ok(out) => {
+                self.error_level = out.status.code().unwrap_or(1);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut combined = String::new();
+                if !stdout.is_empty() {
+                    combined.push_str(&stdout);
+                }
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                combined.trim_end().to_string()
+            }
+            Err(e) => {
+                self.error_level = 1;
+                format!("Shell error: {}", e)
             }
         }
     }
@@ -624,7 +827,7 @@ impl CmdEngine {
             }
             _ => {
                 self.error_level = 1;
-                "The syntax of the command is incorrect.".into()
+                "The syntax of the command is incorrect.".to_string()
             }
         }
     }
@@ -656,7 +859,7 @@ impl CmdEngine {
                 .assoc
                 .iter()
                 .map(|(k, v)| format!("{}={}", k, v))
-                .collect::<Vec<_>>()
+                .collect::<Vec<String>>()
                 .join("\n");
         }
         if let Some(eq) = t.find('=') {
@@ -664,9 +867,11 @@ impl CmdEngine {
             let ft = t[eq + 1..].trim();
             if ft.is_empty() {
                 self.assoc.remove(&ext);
+                self.save_assoc();
                 String::new()
             } else {
                 self.assoc.insert(ext.clone(), ft.to_string());
+                self.save_assoc();
                 format!("{}={}", ext, ft)
             }
         } else {
@@ -689,7 +894,7 @@ impl CmdEngine {
                 .ftype
                 .iter()
                 .map(|(k, v)| format!("{}={}", k, v))
-                .collect::<Vec<_>>()
+                .collect::<Vec<String>>()
                 .join("\n");
         }
         if let Some(eq) = t.find('=') {
@@ -697,9 +902,11 @@ impl CmdEngine {
             let cmd = t[eq + 1..].trim();
             if cmd.is_empty() {
                 self.ftype.remove(&ft);
+                self.save_ftype();
                 String::new()
             } else {
                 self.ftype.insert(ft.clone(), cmd.to_string());
+                self.save_ftype();
                 format!("{}={}", ft, cmd)
             }
         } else {
@@ -707,7 +914,10 @@ impl CmdEngine {
                 Some(v) => format!("{}={}", t, v),
                 None => {
                     self.error_level = 1;
-                    format!("File type '{}' not found or no open command associated with it.", t)
+                    format!(
+                        "File type '{}' not found or no open command associated with it.",
+                        t
+                    )
                 }
             }
         }
@@ -730,14 +940,14 @@ impl CmdEngine {
     fn cmd_color(&mut self, args: &str) -> String {
         let code = args.trim().to_uppercase();
         if code.is_empty() {
-            self.actions.push("COLOR:#0C0C0C:#CCCCCC".into());
+            self.actions.push("COLOR:#0C0C0C:#CCCCCC".to_string());
             self.error_level = 0;
             return String::new();
         }
         let chars: Vec<char> = code.chars().collect();
         if chars.len() != 2 || chars[0] == chars[1] {
             self.error_level = 1;
-            return "Invalid color attribute. Example: COLOR 0A, COLOR 1F, COLOR 07.".into();
+            return "Invalid color attribute. Example: COLOR 0A, COLOR 1F, COLOR 07.".to_string();
         }
         match (win_color(chars[0]), win_color(chars[1])) {
             (Some(bg), Some(fg)) => {
@@ -747,7 +957,7 @@ impl CmdEngine {
             }
             _ => {
                 self.error_level = 1;
-                "Invalid color attribute. Example: COLOR 0A, COLOR 1F, COLOR 07.".into()
+                "Invalid color attribute. Example: COLOR 0A, COLOR 1F, COLOR 07.".to_string()
             }
         }
     }
@@ -783,7 +993,7 @@ impl CmdEngine {
 
         if !target.exists() {
             self.error_level = 1;
-            return "File Not Found".into();
+            return "File Not Found".to_string();
         }
         let mut out = String::new();
         if !bare {
@@ -863,19 +1073,27 @@ impl CmdEngine {
                     .map(|m| m.len())
                     .unwrap_or(0)
                     .cmp(&ma.map(|m| m.len()).unwrap_or(0)),
+                Some("/O:D") | Some("/OD") => {
+                    let ta = ma.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
+                    let tb = mb.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
+                    ta.cmp(&tb)
+                }
+                Some("/O:-D") => {
+                    let ta = ma.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
+                    let tb = mb.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
+                    tb.cmp(&ta)
+                }
                 Some("/O:-N") => b
                     .file_name()
                     .to_string_lossy()
                     .to_lowercase()
                     .cmp(&a.file_name().to_string_lossy().to_lowercase()),
-                _ => db
-                    .cmp(&da)
-                    .then_with(|| {
-                        a.file_name()
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .cmp(&b.file_name().to_string_lossy().to_lowercase())
-                    }),
+                _ => db.cmp(&da).then_with(|| {
+                    a.file_name()
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .cmp(&b.file_name().to_string_lossy().to_lowercase())
+                }),
             }
         });
 
@@ -944,11 +1162,136 @@ impl CmdEngine {
                 let row = chunk
                     .iter()
                     .map(|s| format!("{:<20}", s))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<String>>()
                     .join("  ");
                 out.push_str(&format!("{}\n", row.trim_end()));
             }
         }
+    }
+
+    fn cmd_tree(&mut self, args: &str) -> String {
+        let tokens = tokenize(args);
+        let show_files = tokens.iter().any(|t| t.eq_ignore_ascii_case("/F"));
+        let root = tokens
+            .iter()
+            .find(|t| !t.starts_with('/'))
+            .map(|p| self.resolve_path(p))
+            .unwrap_or_else(|| self.current_dir.clone());
+        if !root.exists() {
+            self.error_level = 1;
+            return "Invalid path".to_string();
+        }
+        let mut out = format!("Folder PATH listing\n{}\n", self.to_virtual_path(&root));
+        self.tree_rec(&root, "", show_files, 0, &mut out);
+        self.error_level = 0;
+        out.trim_end().to_string()
+    }
+
+    fn tree_rec(&self, dir: &Path, prefix: &str, show_files: bool, depth: usize, out: &mut String) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<_> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| show_files || e.path().is_dir())
+            .collect();
+        items.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+        for (i, item) in items.iter().enumerate() {
+            let is_last = i + 1 == items.len();
+            let branch = if is_last { "+---" } else { "|---" };
+            out.push_str(&format!(
+                "{}{}{}\n",
+                prefix,
+                branch,
+                item.file_name().to_string_lossy()
+            ));
+            if item.path().is_dir() {
+                let next_prefix = format!("{}{}", prefix, if is_last { "    " } else { "|   " });
+                self.tree_rec(&item.path(), &next_prefix, show_files, depth + 1, out);
+            }
+        }
+    }
+
+    fn cmd_where(&mut self, args: &str) -> String {
+        let Some(pat) = tokenize(args).into_iter().next() else {
+            self.error_level = 1;
+            return "ERROR: Invalid syntax.".to_string();
+        };
+        let mut hits = Vec::new();
+        if let Ok(rd) = fs::read_dir(&self.current_dir) {
+            for e in rd.filter_map(|x| x.ok()) {
+                let name = e.file_name().to_string_lossy().to_string();
+                if wildcard_match(&pat, &name) {
+                    hits.push(self.to_virtual_path(&e.path()));
+                }
+            }
+        }
+        for bin_dir in ["/system/bin", "/system/xbin"] {
+            let p = Path::new(bin_dir).join(&pat);
+            if p.exists() {
+                hits.push(p.to_string_lossy().to_string());
+            }
+        }
+        if hits.is_empty() {
+            self.error_level = 1;
+            "INFO: Could not find files for the given pattern(s).".to_string()
+        } else {
+            self.error_level = 0;
+            hits.join("\n")
+        }
+    }
+
+    fn cmd_attrib(&mut self, args: &str) -> String {
+        let target = tokenize(args)
+            .into_iter()
+            .find(|t| !t.starts_with('+') && !t.starts_with('-'))
+            .map(|p| self.resolve_path(&p))
+            .unwrap_or_else(|| self.current_dir.clone());
+        let Ok(meta) = fs::metadata(&target) else {
+            self.error_level = 1;
+            return "File not found".to_string();
+        };
+        let mode = meta.permissions().mode();
+        let ro = if mode & 0o200 == 0 { "R" } else { " " };
+        let dir_flag = if meta.is_dir() { "D" } else { "A" };
+        self.error_level = 0;
+        format!("{}  {}   {}", dir_flag, ro, self.to_virtual_path(&target))
+    }
+
+    fn cmd_fc(&mut self, args: &str) -> String {
+        let toks: Vec<String> = tokenize(args)
+            .into_iter()
+            .filter(|t| !t.starts_with('/'))
+            .collect();
+        if toks.len() < 2 {
+            self.error_level = 1;
+            return "FC: Insufficient number of file specifications".to_string();
+        }
+        let a = fs::read_to_string(self.resolve_path(&toks[0])).unwrap_or_default();
+        let b = fs::read_to_string(self.resolve_path(&toks[1])).unwrap_or_default();
+        if a == b {
+            self.error_level = 0;
+            return "FC: no differences encountered".to_string();
+        }
+        self.error_level = 1;
+        let la: Vec<&str> = a.lines().collect();
+        let lb: Vec<&str> = b.lines().collect();
+        let max_len = la.len().max(lb.len());
+        let mut diffs = Vec::new();
+        for i in 0..max_len {
+            let sa = la.get(i).copied().unwrap_or("<EOF>");
+            let sb = lb.get(i).copied().unwrap_or("<EOF>");
+            if sa != sb {
+                diffs.push(format!("Line {}: '{}' <> '{}'", i + 1, sa, sb));
+                if diffs.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        diffs.join("\n")
     }
 
     fn cmd_cd(&mut self, args: &str) -> String {
@@ -964,12 +1307,12 @@ impl CmdEngine {
         let target = self.resolve_path(clean);
         if target.exists() && target.is_dir() {
             self.current_dir = target;
-            self.set_env("HOME", &self.current_dir.to_string_lossy());
+            self.set_env("HOME", &self.current_dir.to_string_lossy().to_string());
             self.error_level = 0;
             String::new()
         } else {
             self.error_level = 1;
-            "The system cannot find the path specified.".into()
+            "The system cannot find the path specified.".to_string()
         }
     }
 
@@ -977,7 +1320,7 @@ impl CmdEngine {
         let tokens = tokenize(args);
         if tokens.is_empty() {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         }
         for tok in tokens {
             let p = self.resolve_path(&tok);
@@ -995,12 +1338,12 @@ impl CmdEngine {
         let rec = tokens.iter().any(|t| t.eq_ignore_ascii_case("/S"));
         let Some(target_arg) = tokens.iter().find(|t| !t.starts_with('/')) else {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         };
         let p = self.resolve_path(target_arg);
         if !p.exists() {
             self.error_level = 1;
-            return "The system cannot find the file specified.".into();
+            return "The system cannot find the file specified.".to_string();
         }
         let res = if rec {
             fs::remove_dir_all(&p)
@@ -1014,7 +1357,7 @@ impl CmdEngine {
             }
             Err(_) => {
                 self.error_level = 1;
-                "The directory is not empty.".into()
+                "The directory is not empty.".to_string()
             }
         }
     }
@@ -1023,7 +1366,7 @@ impl CmdEngine {
         let tokens = tokenize(args);
         if tokens.is_empty() {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         }
         let mut out = String::new();
         for tok in &tokens {
@@ -1031,7 +1374,13 @@ impl CmdEngine {
             match fs::read_to_string(&p) {
                 Ok(content) => {
                     if content.len() > 32768 {
-                        out.push_str(&content[..32768]);
+                        let safe_end = content
+                            .char_indices()
+                            .take_while(|(i, _)| *i < 32768)
+                            .last()
+                            .map(|(i, c)| i + c.len_utf8())
+                            .unwrap_or(0);
+                        out.push_str(&content[..safe_end]);
                         out.push_str("\n...[truncated at 32 KB]");
                     } else {
                         out.push_str(&content);
@@ -1042,7 +1391,7 @@ impl CmdEngine {
                 }
                 Err(_) => {
                     self.error_level = 1;
-                    return "The system cannot find the file specified.".into();
+                    return "The system cannot find the file specified.".to_string();
                 }
             }
         }
@@ -1057,7 +1406,7 @@ impl CmdEngine {
             .collect();
         if tokens.len() < 2 {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         }
         let src_spec = &tokens[0];
         let mut dst = self.resolve_path(&tokens[1]);
@@ -1076,7 +1425,7 @@ impl CmdEngine {
             return match fs::write(&dst, merged) {
                 Ok(_) => {
                     self.error_level = 0;
-                    "        1 file(s) copied.".into()
+                    "        1 file(s) copied.".to_string()
                 }
                 Err(e) => {
                     self.error_level = 1;
@@ -1085,10 +1434,42 @@ impl CmdEngine {
             };
         }
 
+        // Wildcard copy: COPY *.txt backup\
+        if src_spec.contains('*') || src_spec.contains('?') {
+            let r = self.resolve_path(src_spec);
+            let parent = r
+                .parent()
+                .filter(|x| !x.as_os_str().is_empty())
+                .unwrap_or(&self.current_dir);
+            let pat = r
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| src_spec.clone());
+            let _ = fs::create_dir_all(&dst);
+            let mut count = 0usize;
+            if let Ok(rd) = fs::read_dir(parent) {
+                for entry in rd.filter_map(|e| e.ok()) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if entry.path().is_file() && wildcard_match(&pat, &name) {
+                        if fs::copy(entry.path(), dst.join(&name)).is_ok() {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            return if count > 0 {
+                self.error_level = 0;
+                format!("        {} file(s) copied.", count)
+            } else {
+                self.error_level = 1;
+                "File Not Found".to_string()
+            };
+        }
+
         let src = self.resolve_path(src_spec);
         if !src.exists() || !src.is_file() {
             self.error_level = 1;
-            return "The system cannot find the file specified.".into();
+            return "The system cannot find the file specified.".to_string();
         }
         if dst.is_dir() {
             if let Some(name) = src.file_name() {
@@ -1101,7 +1482,7 @@ impl CmdEngine {
         match fs::copy(&src, &dst) {
             Ok(_) => {
                 self.error_level = 0;
-                "        1 file(s) copied.".into()
+                "        1 file(s) copied.".to_string()
             }
             Err(e) => {
                 self.error_level = 1;
@@ -1117,13 +1498,13 @@ impl CmdEngine {
             .collect();
         if tokens.len() < 2 {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         }
         let src = self.resolve_path(&tokens[0]);
         let mut dst = self.resolve_path(&tokens[1]);
         if !src.exists() {
             self.error_level = 1;
-            return "The system cannot find the file specified.".into();
+            return "The system cannot find the file specified.".to_string();
         }
         if dst.is_dir() {
             if let Some(name) = src.file_name() {
@@ -1132,14 +1513,14 @@ impl CmdEngine {
         }
         if fs::rename(&src, &dst).is_ok() {
             self.error_level = 0;
-            return "        1 file(s) moved.".into();
+            return "        1 file(s) moved.".to_string();
         }
         if fs::copy(&src, &dst).is_ok() && fs::remove_file(&src).is_ok() {
             self.error_level = 0;
-            "        1 file(s) moved.".into()
+            "        1 file(s) moved.".to_string()
         } else {
             self.error_level = 1;
-            "Move failed.".into()
+            "Move failed.".to_string()
         }
     }
 
@@ -1147,7 +1528,7 @@ impl CmdEngine {
         let tokens = tokenize(args);
         if tokens.len() < 2 {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         }
         let src = self.resolve_path(&tokens[0]);
         let dst = src
@@ -1159,37 +1540,29 @@ impl CmdEngine {
             String::new()
         } else {
             self.error_level = 1;
-            "The system cannot find the file specified.".into()
+            "The system cannot find the file specified.".to_string()
         }
     }
 
     fn cmd_del(&mut self, args: &str) -> String {
         let tokens = tokenize(args);
+        let recursive = tokens.iter().any(|t| t.eq_ignore_ascii_case("/S"));
         let Some(target_arg) = tokens.iter().find(|t| !t.starts_with('/')) else {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         };
         if target_arg.contains('*') || target_arg.contains('?') {
             let p = self.resolve_path(target_arg);
             let parent = p
                 .parent()
                 .filter(|x| !x.as_os_str().is_empty())
-                .unwrap_or(&self.current_dir);
+                .unwrap_or(&self.current_dir)
+                .to_path_buf();
             let pat = p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| target_arg.clone());
-            let mut deleted = 0usize;
-            if let Ok(rd) = fs::read_dir(parent) {
-                for entry in rd.filter_map(|e| e.ok()) {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if entry.path().is_file() && wildcard_match(&pat, &name) {
-                        if fs::remove_file(entry.path()).is_ok() {
-                            deleted += 1;
-                        }
-                    }
-                }
-            }
+            let deleted = del_wildcard_rec(&parent, &pat, recursive, 0);
             if deleted > 0 {
                 self.error_level = 0;
                 return String::new();
@@ -1208,7 +1581,7 @@ impl CmdEngine {
             String::new()
         } else {
             self.error_level = 1;
-            "Access is denied.".into()
+            "Access is denied.".to_string()
         }
     }
 
@@ -1219,7 +1592,7 @@ impl CmdEngine {
                 .env
                 .iter()
                 .map(|(k, v)| format!("{}={}", k, v))
-                .collect::<Vec<_>>()
+                .collect::<Vec<String>>()
                 .join("\n");
         }
         if args.len() >= 3 && args[..3].eq_ignore_ascii_case("/A ") {
@@ -1246,7 +1619,7 @@ impl CmdEngine {
                 return String::new();
             }
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         }
         if let Some(eq) = args.find('=') {
             let key = args[..eq].trim();
@@ -1297,19 +1670,47 @@ impl CmdEngine {
         } else if rest.len() >= 14 && rest[..14].eq_ignore_ascii_case("CMDEXTVERSION ") {
             let (tok, after) = split_first_token(rest[14..].trim());
             (2 >= tok.parse::<i32>().unwrap_or(0), after)
-        } else if let Some(eq) = rest.find("==") {
-            let lhs = rest[..eq].trim().trim_matches('"');
-            let (rhs, after) = split_first_token(rest[eq + 2..].trim());
-            let rhs_clean = rhs.trim_matches('"');
-            let eq_ok = if ci {
-                lhs.eq_ignore_ascii_case(rhs_clean)
-            } else {
-                lhs == rhs_clean
+        } else if let Some((lhs, op, rhs, after)) = parse_if_comparison(rest) {
+            let ln = lhs.parse::<f64>().ok();
+            let rn = rhs.parse::<f64>().ok();
+            let eq_ok = match op.as_str() {
+                "==" => {
+                    if ci {
+                        lhs.eq_ignore_ascii_case(&rhs)
+                    } else {
+                        lhs == rhs
+                    }
+                }
+                "EQU" => match (ln, rn) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => if ci { lhs.eq_ignore_ascii_case(&rhs) } else { lhs == rhs },
+                },
+                "NEQ" => match (ln, rn) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => if ci { !lhs.eq_ignore_ascii_case(&rhs) } else { lhs != rhs },
+                },
+                "LSS" => match (ln, rn) {
+                    (Some(a), Some(b)) => a < b,
+                    _ => lhs < rhs,
+                },
+                "LEQ" => match (ln, rn) {
+                    (Some(a), Some(b)) => a <= b,
+                    _ => lhs <= rhs,
+                },
+                "GTR" => match (ln, rn) {
+                    (Some(a), Some(b)) => a > b,
+                    _ => lhs > rhs,
+                },
+                "GEQ" => match (ln, rn) {
+                    (Some(a), Some(b)) => a >= b,
+                    _ => lhs >= rhs,
+                },
+                _ => false,
             };
             (eq_ok, after)
         } else {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         };
 
         if negate {
@@ -1339,34 +1740,35 @@ impl CmdEngine {
         let t = args.trim();
         let Some(do_pos) = t.to_uppercase().find(" DO ") else {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         };
         let header = t[..do_pos].trim();
         let body = t[do_pos + 4..].trim();
         let Some(in_start) = header.find('(') else {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         };
         let Some(in_end) = header.rfind(')') else {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         };
-        let inner = &header[in_start + 1..in_end];
-        let is_range = header.len() >= 2 && header[..2].eq_ignore_ascii_case("/L");
-        let is_dirs = header.len() >= 2 && header[..2].eq_ignore_ascii_case("/D");
+        let inner = header[in_start + 1..in_end].trim();
+        let hu = header.to_uppercase();
         let var_token = header
             .split_whitespace()
             .find(|tok| tok.starts_with('%'))
             .unwrap_or("%i");
 
         let mut items: Vec<String> = Vec::new();
-        if is_range {
+        if hu.starts_with("/L ") {
             let nums: Vec<i64> = inner
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter_map(|s| s.trim().parse::<i64>().ok())
                 .collect();
             if nums.len() >= 3 {
-                let (mut cur, step, end) = (nums[0], if nums[1] == 0 { 1 } else { nums[1] }, nums[2]);
+                let mut cur = nums[0];
+                let step = if nums[1] == 0 { 1 } else { nums[1] };
+                let end = nums[2];
                 while (step > 0 && cur <= end) || (step < 0 && cur >= end) {
                     items.push(cur.to_string());
                     cur += step;
@@ -1375,13 +1777,40 @@ impl CmdEngine {
                     }
                 }
             }
-        } else if is_dirs {
+        } else if hu.starts_with("/D ") {
             if let Ok(rd) = fs::read_dir(&self.current_dir) {
                 for e in rd.filter_map(|x| x.ok()) {
                     let name = e.file_name().to_string_lossy().to_string();
-                    if e.path().is_dir() && wildcard_match(inner.trim(), &name) {
+                    if e.path().is_dir() && wildcard_match(inner, &name) {
                         items.push(name);
                     }
+                }
+            }
+        } else if hu.starts_with("/R") {
+            let base = header
+                .split_whitespace()
+                .nth(1)
+                .filter(|s| !s.starts_with('%'))
+                .map(|p| self.resolve_path(p))
+                .unwrap_or_else(|| self.current_dir.clone());
+            collect_files_rec(&base, inner, 0, &mut items);
+        } else if hu.starts_with("/F ") {
+            let src_lines: Vec<String> = if inner.starts_with('"') && inner.ends_with('"') {
+                inner.trim_matches('"').lines().map(|s| s.to_string()).collect()
+            } else if inner.starts_with('\'') && inner.ends_with('\'') {
+                let cmd_in = inner.trim_matches('\'');
+                self.run_line(cmd_in, true)
+                    .lines()
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                fs::read_to_string(self.resolve_path(inner))
+                    .map(|c| c.lines().map(|s| s.to_string()).collect())
+                    .unwrap_or_default()
+            };
+            for ln in src_lines {
+                if !ln.trim().is_empty() {
+                    items.push(ln);
                 }
             }
         } else {
@@ -1395,9 +1824,7 @@ impl CmdEngine {
         let mut out = String::new();
         let short_var = var_token.replace("%%", "%");
         for item in items {
-            let cmd = body
-                .replace(var_token, &item)
-                .replace(&short_var, &item);
+            let cmd = body.replace(var_token, &item).replace(&short_var, &item);
             let res = self.run_line(&cmd, true);
             if !res.is_empty() {
                 if !out.is_empty() {
@@ -1418,7 +1845,7 @@ impl CmdEngine {
             Some(path) => self.run_batch_file(&path, &tokens[1..]),
             None => {
                 self.error_level = 1;
-                "The system cannot find the batch file specified.".into()
+                "The system cannot find the batch file specified.".to_string()
             }
         }
     }
@@ -1430,7 +1857,7 @@ impl CmdEngine {
             .collect();
         if tokens.len() < 2 {
             self.error_level = 1;
-            return "The syntax of the command is incorrect.".into();
+            return "The syntax of the command is incorrect.".to_string();
         }
         let link = self.resolve_path(&tokens[0]);
         let target = self.resolve_path(&tokens[1]);
@@ -1458,7 +1885,7 @@ impl CmdEngine {
         let non_flags: Vec<&String> = tokens.iter().filter(|t| !t.starts_with('/')).collect();
         if non_flags.is_empty() {
             self.error_level = 2;
-            return "FIND: Parameter format not correct".into();
+            return "FIND: Parameter format not correct".to_string();
         }
         let needle = non_flags[0];
         let src = if non_flags.len() >= 2 {
@@ -1542,9 +1969,24 @@ impl CmdEngine {
             }
             Err(_) => {
                 self.error_level = 1;
-                "Invalid code page".into()
+                "Invalid code page".to_string()
             }
         }
+    }
+
+    fn cmd_systeminfo(&mut self) -> String {
+        self.error_level = 0;
+        let mem = fs::read_to_string("/proc/meminfo")
+            .map(|c| c.lines().take(3).collect::<Vec<&str>>().join("\n"))
+            .unwrap_or_default();
+        format!(
+            "Host Name:     {}\nOS Name:       Android {} (CMD Rust Native)\nDevice Model:  {}\nC:\\ Root:      {}\n{}",
+            self.env.get("COMPUTERNAME").cloned().unwrap_or_default(),
+            self.android_ver,
+            self.model,
+            self.c_root.to_string_lossy(),
+            mem
+        )
     }
 
     fn cmd_android(&mut self) -> String {
@@ -1561,14 +2003,17 @@ impl CmdEngine {
 
     fn cmd_help(&mut self) -> String {
         self.error_level = 0;
-        "All 45 built-in commands (Rust native engine, cmd.exe 10.0.28000.3614):\n\
-ASSOC, BREAK, CALL, CD/CHDIR, CLS, COLOR, COPY, DATE, DEL/ERASE, DIR,\n\
-DPATH, ECHO, ENDLOCAL, EXIT, FOR (/L,/D), FTYPE, GOTO, IF (/I,NOT,EXIST),\n\
-KEYS, MD/MKDIR, MKLINK, MOVE, PATH, PAUSE, POPD, PROMPT, PUSHD, RD/RMDIR,\n\
-REM, REN/RENAME, SET (/A,/P), SETLOCAL, SHIFT, START, TIME, TITLE, TYPE,\n\
-VER, VERIFY, VOL\n\n\
-Extras: FIND, FINDSTR, SORT, MORE, CHCP, WHOAMI, HOSTNAME, ANDROID, HELP"
-            .into()
+        "CMD Rust Native Engine (cmd.exe 10.0.28000.3614):\n\
+Built-ins: ASSOC, BREAK, CALL, CD/CHDIR, CLS, COLOR, COPY (*, +), DATE,\n\
+DEL/ERASE (*, /S), DIR (/B,/W,/S,/AD,/A-D,/O:N|S|D), DPATH, ECHO, ENDLOCAL,\n\
+EXIT, FOR (list,/L,/D,/R,/F), FTYPE, GOTO, IF (/I,NOT,EXIST,==,EQU,NEQ,LSS,\n\
+LEQ,GTR,GEQ), KEYS, MD/MKDIR, MKLINK, MOVE, PATH, PAUSE, POPD, PROMPT,\n\
+PUSHD, RD/RMDIR, REM, REN/RENAME, SET (/A,/P), SETLOCAL, SHIFT, START, TIME,\n\
+TITLE, TYPE, VER, VERIFY, VOL\n\n\
+Pipeline & Windows Utils: FIND, FINDSTR, SORT, MORE, CHCP, WHOAMI, HOSTNAME,\n\
+TREE, WHERE, ATTRIB, FC, COMP, PING, IPCONFIG, TASKLIST, SYSTEMINFO, TIMEOUT\n\n\
+Linux Shell: SH <cmd>, !<cmd>, atau ketik langsung perintah /system/bin/"
+            .to_string()
     }
 
     fn switch_drive(&mut self, letter: char) -> String {
@@ -1577,7 +2022,7 @@ Extras: FIND, FINDSTR, SORT, MORE, CHCP, WHOAMI, HOSTNAME, ANDROID, HELP"
             'D' => self.d_root.clone(),
             _ => {
                 self.error_level = 1;
-                return "The system cannot find the drive specified.".into();
+                return "The system cannot find the drive specified.".to_string();
             }
         };
         if target.exists() {
@@ -1586,7 +2031,7 @@ Extras: FIND, FINDSTR, SORT, MORE, CHCP, WHOAMI, HOSTNAME, ANDROID, HELP"
             String::new()
         } else {
             self.error_level = 1;
-            "The system cannot find the drive specified.".into()
+            "The system cannot find the drive specified.".to_string()
         }
     }
 
@@ -1595,7 +2040,7 @@ Extras: FIND, FINDSTR, SORT, MORE, CHCP, WHOAMI, HOSTNAME, ANDROID, HELP"
         if direct.exists() && direct.is_file() {
             return Some(direct);
         }
-        for ext in [".bat", ".cmd", ".BAT", ".CMD"] {
+        for ext in [".bat", ".cmd", ".BAT", ".CMD", ".sh", ".ps1", ".vbs"] {
             let p = self.resolve_path(&format!("{}{}", name, ext));
             if p.exists() && p.is_file() {
                 return Some(p);
@@ -1607,10 +2052,10 @@ Extras: FIND, FINDSTR, SORT, MORE, CHCP, WHOAMI, HOSTNAME, ANDROID, HELP"
     fn run_batch_file(&mut self, path: &Path, args: &[String]) -> String {
         let Ok(content) = fs::read_to_string(path) else {
             self.error_level = 1;
-            return "Cannot read batch file.".into();
+            return "Cannot read batch file.".to_string();
         };
         let lines: Vec<String> = content.lines().map(|l| l.trim().to_string()).collect();
-        let mut labels = BTreeMap::new();
+        let mut labels: BTreeMap<String, usize> = BTreeMap::new();
         for (idx, line) in lines.iter().enumerate() {
             if let Some(rest) = line.strip_prefix(':') {
                 labels.insert(rest.trim().to_uppercase(), idx);
@@ -1797,6 +2242,173 @@ Extras: FIND, FINDSTR, SORT, MORE, CHCP, WHOAMI, HOSTNAME, ANDROID, HELP"
     }
 }
 
+struct Redirects {
+    cmd: String,
+    out_file: Option<String>,
+    out_append: bool,
+    err_file: Option<String>,
+    err_append: bool,
+    in_file: Option<String>,
+}
+
+fn parse_redirects(input: &str) -> Redirects {
+    let mut cmd = String::new();
+    let mut out_file = None;
+    let mut out_append = false;
+    let mut err_file = None;
+    let mut err_append = false;
+    let mut in_file = None;
+
+    let chars: Vec<char> = input.chars().collect();
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            in_quote = !in_quote;
+            cmd.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_quote {
+            // 2>&1
+            if c == '2'
+                && i + 3 < chars.len()
+                && chars[i + 1] == '>'
+                && chars[i + 2] == '&'
+                && chars[i + 3] == '1'
+            {
+                i += 4;
+                continue;
+            }
+            // 2>> or 2>
+            if c == '2' && i + 1 < chars.len() && chars[i + 1] == '>' {
+                err_append = i + 2 < chars.len() && chars[i + 2] == '>';
+                i += if err_append { 3 } else { 2 };
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < chars.len() && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                err_file = Some(chars[start..i].iter().collect::<String>());
+                continue;
+            }
+            // >> or >
+            if c == '>' {
+                out_append = i + 1 < chars.len() && chars[i + 1] == '>';
+                i += if out_append { 2 } else { 1 };
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < chars.len() && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                out_file = Some(chars[start..i].iter().collect::<String>());
+                continue;
+            }
+            // <
+            if c == '<' {
+                i += 1;
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < chars.len() && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                in_file = Some(chars[start..i].iter().collect::<String>());
+                continue;
+            }
+        }
+        cmd.push(c);
+        i += 1;
+    }
+
+    Redirects {
+        cmd,
+        out_file,
+        out_append,
+        err_file,
+        err_append,
+        in_file,
+    }
+}
+
+fn parse_if_comparison(rest: &str) -> Option<(String, String, String, String)> {
+    if let Some(eq) = rest.find("==") {
+        let lhs = rest[..eq].trim().trim_matches('"').to_string();
+        let (rhs, after) = split_first_token(rest[eq + 2..].trim());
+        return Some((lhs, "==".to_string(), rhs.trim_matches('"').to_string(), after));
+    }
+    let (lhs, after1) = split_first_token(rest);
+    let (op, after2) = split_first_token(&after1);
+    let op_u = op.to_uppercase();
+    if matches!(op_u.as_str(), "EQU" | "NEQ" | "LSS" | "LEQ" | "GTR" | "GEQ") {
+        let (rhs, body) = split_first_token(&after2);
+        return Some((
+            lhs.trim_matches('"').to_string(),
+            op_u,
+            rhs.trim_matches('"').to_string(),
+            body,
+        ));
+    }
+    None
+}
+
+fn del_wildcard_rec(dir: &Path, pat: &str, recursive: bool, depth: usize) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let mut deleted = 0usize;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_file() && wildcard_match(pat, &name) {
+            if fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            }
+        } else if recursive && path.is_dir() {
+            deleted += del_wildcard_rec(&path, pat, true, depth + 1);
+        }
+    }
+    deleted
+}
+
+fn collect_files_rec(dir: &Path, pat: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 4 || out.len() > 500 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_file() && wildcard_match(pat, &name) {
+            out.push(path.to_string_lossy().to_string());
+        } else if path.is_dir() {
+            collect_files_rec(&path, pat, depth + 1, out);
+        }
+    }
+}
+
+fn is_android_bin_exists(cmd: &str) -> bool {
+    if cmd.contains('/') || cmd.contains('\\') || cmd.contains('.') {
+        return false;
+    }
+    Path::new("/system/bin").join(cmd).exists() || Path::new("/system/xbin").join(cmd).exists()
+}
+
+fn shell_escape(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn win_color(c: char) -> Option<&'static str> {
     match c {
         '0' => Some("#0C0C0C"),
@@ -1877,8 +2489,8 @@ fn split_chained(input: &str) -> Vec<(&'static str, String)> {
     let mut cur = String::new();
     let chars: Vec<char> = input.chars().collect();
     let mut in_quote = false;
-    let mut last_op = "";
-    let mut i = 0;
+    let mut last_op: &'static str = "";
+    let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
         if c == '"' {
@@ -1888,6 +2500,11 @@ fn split_chained(input: &str) -> Vec<(&'static str, String)> {
             continue;
         }
         if !in_quote && c == '&' {
+            if i > 0 && chars[i - 1] == '>' {
+                cur.push(c);
+                i += 1;
+                continue;
+            }
             out.push((last_op, cur.clone()));
             cur.clear();
             if i + 1 < chars.len() && chars[i + 1] == '&' {
@@ -1932,28 +2549,12 @@ fn split_pipe(input: &str) -> Vec<String> {
     out
 }
 
-fn parse_redirect(input: &str) -> (String, Option<String>, bool) {
-    let chars: Vec<char> = input.chars().collect();
-    let mut in_quote = false;
-    for i in 0..chars.len() {
-        if chars[i] == '"' {
-            in_quote = !in_quote;
-        } else if !in_quote && chars[i] == '>' {
-            let append = i + 1 < chars.len() && chars[i + 1] == '>';
-            let left: String = chars[..i].iter().collect();
-            let right_start = i + if append { 2 } else { 1 };
-            let right: String = chars[right_start..].iter().collect();
-            return (left, Some(right.trim().to_string()), append);
-        }
-    }
-    (input.to_string(), None, false)
-}
-
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_idx, mut match_idx) = (None, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
     while ti < t.len() {
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
@@ -1992,10 +2593,22 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_init(
     android_ver: JString,
     has_storage: jboolean,
 ) {
-    let c: String = env.get_string(&c_root).map(|s| s.into()).unwrap_or_default();
-    let d: String = env.get_string(&d_root).map(|s| s.into()).unwrap_or_default();
-    let m: String = env.get_string(&model).map(|s| s.into()).unwrap_or_default();
-    let v: String = env.get_string(&android_ver).map(|s| s.into()).unwrap_or_default();
+    let c: String = env
+        .get_string(&c_root)
+        .map(String::from)
+        .unwrap_or_default();
+    let d: String = env
+        .get_string(&d_root)
+        .map(String::from)
+        .unwrap_or_default();
+    let m: String = env
+        .get_string(&model)
+        .map(String::from)
+        .unwrap_or_default();
+    let v: String = env
+        .get_string(&android_ver)
+        .map(String::from)
+        .unwrap_or_default();
     if let Ok(mut guard) = ENGINE.lock() {
         *guard = Some(CmdEngine::new(&c, &d, &m, &v, has_storage == JNI_TRUE));
     }
@@ -2007,7 +2620,10 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_exec(
     _class: JClass,
     line: JString,
 ) -> jstring {
-    let input: String = env.get_string(&line).map(|s| s.into()).unwrap_or_default();
+    let input: String = env
+        .get_string(&line)
+        .map(String::from)
+        .unwrap_or_default();
     let out = if let Ok(mut guard) = ENGINE.lock() {
         if let Some(eng) = guard.as_mut() {
             let text = eng.run_line(&input, false);
@@ -2018,10 +2634,10 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_exec(
                 format!("{}\u{0001}{}", text, acts.join("\u{0002}"))
             }
         } else {
-            "Engine not initialized.".into()
+            "Engine not initialized.".to_string()
         }
     } else {
-        "Engine lock error.".into()
+        "Engine lock error.".to_string()
     };
     to_jstring(&mut env, out)
 }
@@ -2035,7 +2651,7 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_getPrompt(
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|e| e.get_prompt()))
-        .unwrap_or_else(|| "C:\\>".into());
+        .unwrap_or_else(|| "C:\\>".to_string());
     to_jstring(&mut env, p)
 }
 
@@ -2059,8 +2675,14 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_setVar(
     key: JString,
     value: JString,
 ) {
-    let k: String = env.get_string(&key).map(|s| s.into()).unwrap_or_default();
-    let v: String = env.get_string(&value).map(|s| s.into()).unwrap_or_default();
+    let k: String = env
+        .get_string(&key)
+        .map(String::from)
+        .unwrap_or_default();
+    let v: String = env
+        .get_string(&value)
+        .map(String::from)
+        .unwrap_or_default();
     if let Ok(mut guard) = ENGINE.lock() {
         if let Some(eng) = guard.as_mut() {
             eng.set_env(&k, &v);
@@ -2074,7 +2696,10 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_complete(
     _class: JClass,
     input: JString,
 ) -> jstring {
-    let s: String = env.get_string(&input).map(|x| x.into()).unwrap_or_default();
+    let s: String = env
+        .get_string(&input)
+        .map(String::from)
+        .unwrap_or_default();
     let res = ENGINE
         .lock()
         .ok()
@@ -2094,7 +2719,8 @@ pub extern "system" fn Java_com_cmdport_android_NativeCmd_refreshRoot(
             if let Some(eng) = guard.as_mut() {
                 if eng.c_root.exists() && !eng.current_dir.starts_with(&eng.c_root) {
                     eng.current_dir = eng.c_root.clone();
-                    eng.set_env("HOME", &eng.current_dir.to_string_lossy().to_string());
+                    let home = eng.current_dir.to_string_lossy().to_string();
+                    eng.set_env("HOME", &home);
                 }
             }
         }
